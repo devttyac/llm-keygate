@@ -101,3 +101,111 @@ jobs:
             echo "ERROR: Secret prefix or local user path found in repository." >&2
             exit 1
           fi
+
+  verify-linux-e2e:
+    runs-on: ubuntu-latest
+    needs: verify-linux
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Live Linux systemd E2E lifecycle (install -> doctor -> set-key -> uninstall)
+        run: |
+          /usr/bin/python3 -I - <<'PY'
+          import json, os, pty, select, subprocess, sys, time, urllib.request
+
+          def run_pty(cmd, prompts):
+              """Run cmd attached to a real PTY, feeding scripted replies on matching prompts."""
+              pid, fd = pty.fork()
+              if pid == 0:
+                  os.execv(cmd[0], cmd)
+              buf = b""
+              idx = 0
+              deadline = time.time() + 120
+              try:
+                  while time.time() < deadline:
+                      r, _, _ = select.select([fd], [], [], 0.2)
+                      if r:
+                          try:
+                              chunk = os.read(fd, 4096)
+                          except OSError:
+                              break
+                          if not chunk:
+                              break
+                          sys.stdout.buffer.write(chunk)
+                          sys.stdout.buffer.flush()
+                          buf += chunk
+                          while idx < len(prompts) and prompts[idx][0] in buf:
+                              os.write(fd, prompts[idx][1])
+                              buf = buf.split(prompts[idx][0], 1)[1]
+                              idx += 1
+                      wpid, status = os.waitpid(pid, os.WNOHANG)
+                      if wpid == pid:
+                          return os.waitstatus_to_exitcode(status)
+                  else:
+                      raise RuntimeError(f"timed out running {cmd}")
+                  _, status = os.waitpid(pid, 0)
+                  return os.waitstatus_to_exitcode(status)
+              finally:
+                  os.close(fd)
+
+          repo = os.getcwd()
+          # 1. Install with claude-code multi-endpoint config
+          rc = run_pty(
+              [
+                  "/usr/bin/env", "-i", "/bin/bash", "--noprofile", "--norc",
+                  f"{repo}/scripts/linux/install.sh",
+                  "--config", f"{repo}/examples/routes.claude-code.json",
+              ],
+              [
+                  (b"Type yes to continue: ", b"yes\n"),
+                  (b"Type yes to continue: ", b"yes\n"),
+              ],
+          )
+          assert rc == 0, f"install.sh failed with exit {rc}"
+
+          # 2. Verify real systemd service is active and DAC permissions block interactive user
+          subprocess.run(["systemctl", "is-active", "--quiet", "llm-keygate.service"], check=True)
+          subprocess.run(["/usr/bin/python3", "-I", "/usr/local/libexec/llm-keygate/doctor.py", "--all"], check=True)
+          assert not os.access("/etc/llm-keygate/keys", os.R_OK)
+          assert not os.access("/etc/llm-keygate/keys", os.W_OK)
+          assert not os.access("/etc/llm-keygate/keys/canary.key", os.R_OK)
+
+          # 3. Onboard a dummy key via set-key.sh and verify both shared routes report present
+          rc = run_pty(
+              [
+                  "/usr/bin/env", "-i", "/bin/bash", "--noprofile", "--norc",
+                  "/usr/local/libexec/llm-keygate/set-key.sh", "anthropic",
+              ],
+              [
+                  (b"(input hidden): ", b"dummy-e2e-test-key-0123456789abcdef\n"),
+              ],
+          )
+          assert rc == 0, f"set-key.sh failed with exit {rc}"
+          assert not os.access("/etc/llm-keygate/keys/anthropic.key", os.R_OK)
+
+          op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          with op.open("http://127.0.0.1:4195/health", timeout=5) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          assert data["routes"]["anthropic-messages"]["status"] == "present", data
+          assert data["routes"]["anthropic-count-tokens"]["status"] == "present", data
+
+          # 4. Uninstall cleanly (removing service, binaries, /etc/llm-keygate, and _keygate)
+          rc = run_pty(
+              [
+                  "/usr/bin/env", "-i", "/bin/bash", "--noprofile", "--norc",
+                  "/usr/local/libexec/llm-keygate/uninstall.sh",
+              ],
+              [
+                  (b"Type yes to continue: ", b"yes\n"),
+                  (b"Type yes to delete: ", b"yes\n"),
+                  (b"Type yes to remove: ", b"yes\n"),
+              ],
+          )
+          assert rc == 0, f"uninstall.sh failed with exit {rc}"
+          assert not os.path.exists("/usr/local/libexec/llm-keygate")
+          assert not os.path.exists("/etc/llm-keygate")
+          assert not os.path.exists("/etc/systemd/system/llm-keygate.service")
+          assert subprocess.run(["id", "-u", "_keygate"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+          print("LINUX_SYSTEMD_E2E_PASS")
+          PY
