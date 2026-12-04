@@ -151,5 +151,7 @@ def test_doctor_intruder_and_all(live_daemon, tmp_path):
             )
             assert r_all.returncode == 0
             assert "RESULT: PASS" in r_all.stdout
+            expected_label = "PASS: root:wheel" if sys.platform == "darwin" else "PASS: root:root"
+            assert expected_label in r_all.stdout
         finally:
             os.chmod(locked, stat.S_IRUSR | stat.S_IWUSR)

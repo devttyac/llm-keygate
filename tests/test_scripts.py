@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,7 @@ def test_scripts_reject_non_tty(script_name):
     assert "terminal" in res.stderr.lower()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS installer runtime test")
 def test_install_preflight_only_succeeds():
     res = subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", str(SCRIPTS_DIR / "install.sh"), "--preflight-only"],
@@ -95,6 +97,7 @@ def test_install_preflight_only_succeeds():
         assert re.search(rf"[0-9a-f]{{64}}\s+{re.escape(fname)}", res.stdout), f"missing hash for {fname}"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS installer runtime test")
 def test_install_rejects_symlink_and_invalid_config(tmp_path):
     target = tmp_path / "real.json"
     target.write_text(json.dumps({"port": 4195, "routes": {}}), encoding="utf-8")

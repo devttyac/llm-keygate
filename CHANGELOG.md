@@ -2,6 +2,13 @@
 
 All notable changes to `llm-keygate` are documented in this file.
 
+## [1.2.0] - 2026-12-05
+
+### Added
+- **Linux `systemd` lifecycle scripts (`scripts/linux/install.sh`, `scripts/linux/set-key.sh`, `scripts/linux/uninstall.sh`):** Clean-environment (`env -i`) Linux installer/reinstaller, key onboarding/rotation, and interactive uninstaller with idempotent `groupadd --system _keygate` + `useradd --system -g _keygate`, `root:root` `/usr/bin/python3` symlink-chain verification, GNU `sha256sum`, `getent passwd`, atomic `0600` staging, `0750`/`0640` key DAC isolation, and `sudo -k` cleanup.
+- **Hardened `systemd` service unit (`llm-keygate.service`):** Runs `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py` as `_keygate:_keygate` with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, and `journald` logging.
+- **Cross-platform `src/doctor.py` & Dual-OS CI:** `doctor.py --all` reports OS-appropriate `root:wheel` (macOS) / `root:root` (Linux) labels; added `tests/test_linux_scripts.py` and `verify-linux` (`ubuntu-latest`) CI job alongside `macos-latest`.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

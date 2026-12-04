@@ -1,6 +1,6 @@
 # llm-keygate
 
-**OS-user API key isolation proxy for AI coding agents on macOS.**
+**OS-user API key isolation proxy for AI coding agents on macOS and Linux.**
 
 `llm-keygate` keeps LLM API keys out of your shell environment, dotfiles, and project directories. Keys live in a `root`-owned directory (`/etc/llm-keygate/keys`, mode `0750 root:_keygate`) that neither your interactive login user nor any AI coding agent (Claude Code, Codex CLI, Antigravity, Cursor, Aider, or untrusted scripts) can read, list, or delete. Agents call a hardened localhost proxy (`127.0.0.1:4195`) that injects the provider API key on the wire over direct TLS to explicitly allowlisted HTTPS endpoints.
 
@@ -14,7 +14,7 @@ Harness-specific deny rules (`permissions.deny`, sandbox profiles) are useful de
 
 ---
 
-## How It Works (In Plain English)
+## How It Works
 
 Think of `llm-keygate` as a **locked safe paired with a selective local rerouter**:
 
@@ -91,8 +91,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model, accepted limits (`L1`â
 
 ## Platform Support & Roadmap
 
-- **v1.1 (Current):** macOS (`launchd` + `dscl`, Apple `/usr/bin/python3` 3.9+) with opt-in SSE streaming passthrough (cross-chunk key redaction), per-route query-parameter allowlists, shared `key_id` across provider endpoints, and turnkey Claude Code CLI (API-key mode) support.
-- **v1.2 (Planned):** Linux `systemd` support (dedicated system user, `systemd` service unit with `ProtectSystem=strict`, and Linux installer/uninstaller). Linux `systemd` support is intentionally deferred to `v1.2` so `v1.1` interactive CLI/IDE streaming support ships first.
+- **v1.2 (Current):** macOS (`launchd` + `dscl`) **and** Linux (`systemd` + `useradd`), Python 3.9+ standard library only, with opt-in SSE streaming passthrough (cross-chunk key redaction), per-route query-parameter allowlists, shared `key_id` across provider endpoints, and turnkey Claude Code CLI (API-key mode) support.
 
 ---
 
@@ -147,7 +146,43 @@ Expected output confirms:
 - Direct read of `/etc/llm-keygate/keys/canary.key` is blocked (`PermissionError`).
 - Unregistered route `POST /v1/unregistered` is refused (`HTTP 403`).
 - Canary health endpoint `GET /v1/canary/status` returns `200 {"status":"present"}`.
-- `/usr/bin/python3` symlink chain is `root:wheel` owned.
+- `/usr/bin/python3` symlink chain is `root:wheel` (macOS) / `root:root` (Linux) owned.
+
+---
+
+## Quick Start (Linux `systemd`, ~3 minutes)
+
+On Linux (Ubuntu/Debian/Fedora/Arch with `systemd` and `/usr/bin/python3` 3.9+):
+
+1. **Install the hardened `systemd` service** (`llm-keygate.service`, running as `_keygate` with `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, and `journald` logging):
+
+```bash
+/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/linux/install.sh
+```
+
+*(Pass `--config ./examples/routes.claude-code.json` or `./examples/routes.multi-provider.json` to select a provider config.)*
+
+2. **Onboard an API key:**
+
+```bash
+/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh anthropic
+```
+
+3. **Verify isolation with `doctor.py`:**
+
+```bash
+/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --all
+```
+
+4. **Check service logs (`journald`) or uninstall:**
+
+```bash
+journalctl -u llm-keygate -n 50
+```
+
+```bash
+/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/uninstall.sh
+```
 
 ---
 

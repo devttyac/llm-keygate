@@ -1,6 +1,6 @@
 # Contributing to `llm-keygate`
 
-Contributions that improve security, reliability, documentation, or cross-platform support (including the planned v1.2 Linux `systemd` port) are welcome.
+Contributions that improve security, reliability, documentation, or cross-platform support (macOS `launchd` and Linux `systemd`) are welcome.
 
 ## Development Setup
 
@@ -17,8 +17,8 @@ Run all checks before opening a pull request:
 
 ```bash
 /usr/bin/python3 -I -m py_compile src/config.py src/server.py src/doctor.py examples/client_example.py
-/bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh
-shellcheck scripts/install.sh scripts/set-key.sh scripts/uninstall.sh
+/bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
+shellcheck scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
 pytest -q tests/
 ```
 

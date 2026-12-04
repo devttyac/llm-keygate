@@ -2,7 +2,7 @@
 
 ## Security Objective
 
-`llm-keygate` isolates LLM provider API keys from the interactive macOS user account (and all AI coding agents, CLI tools, and scripts running under that account) using Layer 1 OS discretionary access control (DAC) and a hardened localhost reverse proxy running under a dedicated unprivileged system user (`_keygate`).
+`llm-keygate` isolates LLM provider API keys from the interactive macOS or Linux user account (and all AI coding agents, CLI tools, and scripts running under that account) using Layer 1 OS discretionary access control (DAC) and a hardened localhost reverse proxy running under a dedicated unprivileged system user (`_keygate`).
 
 ---
 
@@ -33,7 +33,7 @@
 - **L6 — Partial/encoded key reflection:** Redaction strips the exact raw key string. If an upstream API transforms or partially truncates a key before echoing it back, raw byte matching will not catch the transformed substring.
 - **L7 — No per-client authentication on localhost:** Any local user on the same macOS machine can reach `127.0.0.1:4195`. `llm-keygate` is designed for single-user developer workstations, not multi-tenant shared hosts.
 - **L8 — Interactive Terminal startup files:** Running `install.sh` or `set-key.sh` via `env -i bash --noprofile --norc` avoids shell profile injection, but the scripts still display parent process info and `~/.zshrc`/`~/.zprofile` timestamps so the operator can verify the Terminal session itself was not tampered with.
-- **L9 — macOS-only in v1.1:** `launchd` and `dscl` are macOS-specific. Linux `systemd` support is planned for `v1.2`.
+- **L9 — Platform scope (`v1.2`):** Supports macOS (`launchd` + `dscl`) and Linux (`systemd` + `useradd`). On Linux, `llm-keygate.service` adds defense-in-depth `systemd` sandboxing (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, `journald` logging); Windows is not supported.
 
 ---
 

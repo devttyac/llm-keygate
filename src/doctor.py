@@ -165,8 +165,9 @@ def main(argv=None) -> int:
     if check_trusted_health(proxy_url) != 0:
         ok = False
     print("  [4/4] python-chain     ", end="")
+    root_label = "root:wheel" if sys.platform == "darwin" else "root:root"
     if check_python_root_chain():
-        print("PASS: root:wheel")
+        print(f"PASS: {root_label}")
     else:
         print("FAIL: non-root or writable interpreter chain")
         ok = False
