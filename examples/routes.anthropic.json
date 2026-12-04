@@ -1,0 +1,12 @@
+{
+  "port": 4195,
+  "routes": {
+    "anthropic": {
+      "path": "/v1/anthropic",
+      "upstream_host": "api.anthropic.com",
+      "upstream_path": "/v1/messages",
+      "auth_header": "x-api-key",
+      "auth_prefix": ""
+    }
+  }
+}

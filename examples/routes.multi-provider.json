@@ -1,0 +1,33 @@
+{
+  "port": 4195,
+  "routes": {
+    "anthropic": {
+      "path": "/v1/anthropic",
+      "upstream_host": "api.anthropic.com",
+      "upstream_path": "/v1/messages",
+      "auth_header": "x-api-key",
+      "auth_prefix": ""
+    },
+    "openai": {
+      "path": "/v1/openai",
+      "upstream_host": "api.openai.com",
+      "upstream_path": "/v1/chat/completions",
+      "auth_header": "authorization",
+      "auth_prefix": "Bearer "
+    },
+    "gemini": {
+      "path": "/v1/gemini",
+      "upstream_host": "generativelanguage.googleapis.com",
+      "upstream_path": "/v1beta/models/gemini-2.5-flash:generateContent",
+      "auth_header": "x-goog-api-key",
+      "auth_prefix": ""
+    },
+    "openrouter": {
+      "path": "/v1/openrouter",
+      "upstream_host": "openrouter.ai",
+      "upstream_path": "/api/v1/chat/completions",
+      "auth_header": "authorization",
+      "auth_prefix": "Bearer "
+    }
+  }
+}
