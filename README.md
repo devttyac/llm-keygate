@@ -119,6 +119,11 @@ To install with the multi-provider example config (Anthropic, OpenAI, Gemini, Op
 /usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh --config ./examples/routes.multi-provider.json
 ```
 
+**Why the command looks like that:**
+- `/usr/bin/env -i` wipes all shell environment variables so nothing in your terminal (such as a modified `PATH` or `HTTP_PROXY`) can interfere before `sudo`.
+- `/bin/bash --noprofile --norc` runs Apple's built-in Bash without loading `~/.zshrc`, `~/.bashrc`, or startup scripts.
+- `--config <file>` chooses which route address book to install into `/etc/llm-keygate/routes.json` (without `--config`, fresh installs default to `examples/routes.anthropic.json`). You do **not** need to onboard keys for every route immediately — any route without a key simply reports `"absent"` in `/health` and returns `503` until you run `set-key.sh <route-id>`.
+
 The installer:
 1. Verifies `/usr/bin/python3` is `root:wheel` across its symlink chain and prints SHA-256 fingerprints of all files before requesting `sudo`.
 2. Creates system user `_keygate` (UID/GID `400..499`), `/usr/local/libexec/llm-keygate`, `/etc/llm-keygate/routes.json` (`0644`), `/etc/llm-keygate/keys` (`0750 root:_keygate`), and a non-secret `canary.key` (`0640`).
