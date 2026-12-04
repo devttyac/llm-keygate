@@ -211,6 +211,43 @@ Because `llm-keygate` maps exact fixed paths (`/v1/anthropic` -> `/v1/messages`,
 - Configure a route whose `path` matches the SDK's endpoint path (for example `"path": "/v1/messages"` with `base_url="http://127.0.0.1:4195"` and a placeholder `api_key="managed-by-keygate"` — `llm-keygate` strips the placeholder and injects the real key), or
 - Call `http://127.0.0.1:4195/v1/<route>` directly via HTTP/urllib.
 
+### Claude Code CLI (Anthropic API Key Mode, Non-OAuth)
+
+If you use Claude Code with an Anthropic API key (rather than OAuth) and want to keep your real `ANTHROPIC_API_KEY` out of your shell environment, the routing pattern is:
+
+1. **Add an exact `/v1/messages` route to `routes.json`** (and install it via `install.sh --config /path/to/routes.json`):
+
+```json
+{
+  "port": 4195,
+  "routes": {
+    "anthropic": {
+      "path": "/v1/messages",
+      "upstream_host": "api.anthropic.com",
+      "upstream_path": "/v1/messages",
+      "auth_header": "x-api-key",
+      "auth_prefix": ""
+    }
+  }
+}
+```
+
+2. **Store your real Anthropic API key** in Terminal.app:
+
+```bash
+/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh anthropic
+```
+
+3. **Launch with a placeholder key and local Base URL** (`llm-keygate` strips the placeholder `x-api-key` header and injects the real key from `/etc/llm-keygate/keys/anthropic.key`):
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:4195 ANTHROPIC_API_KEY=managed-by-keygate NO_PROXY=127.0.0.1,localhost claude
+```
+
+> **Important `v1.0` compatibility note:** Full interactive Claude Code CLI sessions rely on **SSE streaming** and may append query parameters such as `/v1/messages?beta=true` or call auxiliary endpoints (such as `/v1/messages/count_tokens`). In `v1.0`, `llm-keygate` intentionally **buffers full responses** (to guarantee byte-level key redaction, see `L5` in [SECURITY.md](SECURITY.md)) and **rejects query strings** (`403`) on proxy routes. As a result:
+> - **Supported in `v1.0`:** Non-streaming Anthropic SDK calls, scripts, and automation tools targeting `POST /v1/messages` (no query string).
+> - **Not yet supported in `v1.0`:** Full interactive streaming Claude Code CLI sessions. SSE streaming passthrough and optional query-parameter allowlists are planned for a future release alongside Linux `systemd` support.
+
 ---
 
 ## Uninstall
