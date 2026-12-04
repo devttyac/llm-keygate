@@ -14,6 +14,37 @@ Harness-specific deny rules (`permissions.deny`, sandbox profiles) are useful de
 
 ---
 
+## How It Works (In Plain English)
+
+Think of `llm-keygate` as a **locked safe paired with a selective local rerouter**:
+
+1. **Your keys are locked in a room your Mac account cannot enter.** `llm-keygate` runs in the background as its own macOS system account (`_keygate`) and stores keys in `/etc/llm-keygate/keys/`. Your normal Mac login—and every AI agent, terminal, or script running under it—gets `Permission Denied` from macOS itself if it tries to read, list, or delete those files.
+2. **`routes.json` acts as an administrator-locked address book.** You preset the exact provider endpoints allowed to use each key (for example, `anthropic.key` can only ever be sent to `https://api.anthropic.com/v1/messages`). Because `/etc/llm-keygate/routes.json` is owned by `root`, an AI agent cannot edit it to add an attacker's URL. Any request to an unlisted path is dropped immediately (`403 Forbidden`).
+3. **Your apps send keyless requests to `127.0.0.1:4195`.** `llm-keygate` does **not** intercept general internet traffic on your Mac—it is opt-in per app. When an app you point to `127.0.0.1:4195` sends a request, `llm-keygate` checks `routes.json`, attaches the matching API key from the locked folder, forwards the request over HTTPS to the provider, and redacts (`[REDACTED]`) the key if the provider's response ever echoes it back.
+
+### Connecting Any App in 3 Steps
+
+You do not need custom `llm-keygate` code inside your app—only a configurable API Base URL (which standard SDKs already support):
+
+1. **Declare the provider endpoint in `routes.json`** (installed via `install.sh --config`), mapping a local path to the real upstream host and path.
+2. **Store the real key once** in Terminal.app via `set-key.sh <route-id>`.
+3. **Point your app's Base URL to `http://127.0.0.1:4195`** and leave the API key blank (or use a dummy placeholder such as `managed-by-keygate`, which `llm-keygate` strips before injecting the real key).
+
+| Setting | Without `llm-keygate` | With `llm-keygate` (local dev) |
+|---|---|---|
+| **App Base URL** | `https://api.openai.com` | `http://127.0.0.1:4195` |
+| **App API Key** | Real secret in `.env` / shell | None or placeholder (`managed-by-keygate`) |
+| **Can AI agents read the key?** | Yes (same macOS user) | No (`EACCES` enforced by macOS) |
+
+When deploying the same app to production, leave the Base URL at the provider's normal default and supply the key from your cloud secret manager—zero code changes required.
+
+### What About AI CLIs and IDEs?
+
+- **Protecting your keys *from* CLIs and IDEs (works for all tools today):** Even when Claude Code, Codex CLI, Antigravity, or Cursor use their own subscription/OAuth login, keeping your personal API keys in `llm-keygate` prevents any of them from reading or exfiltrating your keys while they edit code or run shell commands.
+- **Routing a CLI or IDE's own BYOK traffic through `llm-keygate`:** Works for tools that accept a custom Base URL and do not require live SSE streaming. Note that `v1.0` buffers responses to guarantee byte-level key redaction (`L5` in [SECURITY.md](SECURITY.md)) and enforces exact paths from `routes.json`, so interactive streaming-only IDEs are better suited for a future streaming-enabled release.
+
+---
+
 ## Architecture
 
 ```mermaid
