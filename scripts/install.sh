@@ -236,16 +236,12 @@ STAGED=1
 for f in "${SRC_FILES[@]}"; do
   rel=$(rel_path_for "$f")
   [ ! -L "$REPO/$rel" ] || fail "symlink refused: $REPO/$rel"
-  /usr/bin/sudo /usr/bin/tee "$STAGING/$f" >/dev/null < "$REPO/$rel" || fail "stage $f"
-  /usr/bin/sudo /usr/sbin/chown root:wheel "$STAGING/$f" || fail "chown staged $f"
-  /usr/bin/sudo /bin/chmod 600 "$STAGING/$f" || fail "chmod staged $f"
+  /usr/bin/sudo /usr/bin/install -o root -g wheel -m 600 "$REPO/$rel" "$STAGING/$f" || fail "stage $f"
 done
 
 if [ -n "$CONFIG_TO_INSTALL" ]; then
   [ ! -L "$CONFIG_TO_INSTALL" ] || fail "symlink refused: $CONFIG_TO_INSTALL"
-  /usr/bin/sudo /usr/bin/tee "$STAGING/routes.json" >/dev/null < "$CONFIG_TO_INSTALL" || fail "stage routes.json"
-  /usr/bin/sudo /usr/sbin/chown root:wheel "$STAGING/routes.json" || fail "chown staged routes.json"
-  /usr/bin/sudo /bin/chmod 600 "$STAGING/routes.json" || fail "chmod staged routes.json"
+  /usr/bin/sudo /usr/bin/install -o root -g wheel -m 600 "$CONFIG_TO_INSTALL" "$STAGING/routes.json" || fail "stage routes.json"
   /usr/bin/sudo "$PYTHON_BIN" -I -B "$STAGING/config.py" --validate "$STAGING/routes.json" >/dev/null \
     || fail "staged routes.json failed validation"
 fi

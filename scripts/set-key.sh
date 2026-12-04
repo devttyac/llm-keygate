@@ -104,6 +104,7 @@ sys.stdout.write(s)') || fail "key must be at least 16 characters with no CR/LF/
 unset RAW_KEY
 
 TMP_FILE=""
+# shellcheck disable=SC2329
 cleanup() {
   if [ -n "$TMP_FILE" ] && /usr/bin/sudo -n true 2>/dev/null; then
     /usr/bin/sudo -n /bin/rm -f "$TMP_FILE" 2>/dev/null || true
