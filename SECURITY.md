@@ -29,11 +29,11 @@
 - **L2 — Root compromise:** If an attacker obtains `root` on the host, OS user isolation is defeated. Never run AI agents with `sudo` or passwordless `sudo`.
 - **L3 — Same-host `sudo` social engineering:** If a user approves a malicious `sudo` prompt, the attacker can read `/etc/llm-keygate/keys`. Always verify file fingerprints before entering your `sudo` password.
 - **L4 — Unencrypted loopback traffic:** Client-to-proxy traffic on `127.0.0.1` is plain HTTP (containing prompts/responses, never API keys). Any `root` process could sniff loopback, which is already covered by L2.
-- **L5 — No streaming (SSE) passthrough in v1.0:** `server.py` buffers upstream responses (up to 20 MB) so it can perform exact byte-level key redaction and `Content-Length` recalculation before returning bytes to the client.
+- **L5 — Bounded streaming & response redaction:** Buffered routes (`stream: false`, default) cap responses at 20 MB. Opt-in SSE routes (`stream: true`) stream via HTTP/1.1 chunked encoding with a rolling overlap buffer (`len(key_bytes) - 1`) to redact keys even across chunk boundaries, capped at 50 MB (`MAX_STREAM_BYTES`) and per-read timeouts; mid-stream cap or timeout aborts the connection without emitting the held overlap tail or terminating chunk.
 - **L6 — Partial/encoded key reflection:** Redaction strips the exact raw key string. If an upstream API transforms or partially truncates a key before echoing it back, raw byte matching will not catch the transformed substring.
 - **L7 — No per-client authentication on localhost:** Any local user on the same macOS machine can reach `127.0.0.1:4195`. `llm-keygate` is designed for single-user developer workstations, not multi-tenant shared hosts.
 - **L8 — Interactive Terminal startup files:** Running `install.sh` or `set-key.sh` via `env -i bash --noprofile --norc` avoids shell profile injection, but the scripts still display parent process info and `~/.zshrc`/`~/.zprofile` timestamps so the operator can verify the Terminal session itself was not tampered with.
-- **L9 — macOS-only in v1.0:** `launchd` and `dscl` are macOS-specific. Linux `systemd` support is planned for v1.1.
+- **L9 — macOS-only in v1.1:** `launchd` and `dscl` are macOS-specific. Linux `systemd` support is planned for `v1.2`.
 
 ---
 

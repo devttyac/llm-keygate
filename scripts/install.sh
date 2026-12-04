@@ -418,7 +418,7 @@ with op.open(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=5) as r:
 echo ""
 echo "== Next steps"
 echo "Add or rotate a key only in Terminal.app via:"
-echo "  /usr/bin/env -i /bin/bash --noprofile --norc $DIR/set-key.sh <route-id>"
-echo "Configured routes in $ROUTES_DEST:"
-"$PYTHON_BIN" -I -B "$DIR/config.py" --list-routes "$ROUTES_DEST" | /usr/bin/sed 's/^/  - /'
+echo "  /usr/bin/env -i /bin/bash --noprofile --norc $DIR/set-key.sh <key-id>"
+echo "Configured key IDs in $ROUTES_DEST:"
+"$PYTHON_BIN" -I -B "$DIR/config.py" --list-keys "$ROUTES_DEST" | /usr/bin/sed 's/^/  - /'
 echo "Done."

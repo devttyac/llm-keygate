@@ -4,7 +4,7 @@
 Runs as dedicated unprivileged macOS system account `_keygate` via LaunchDaemon
 (`/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py`).
 Routes are loaded from root-owned `/etc/llm-keygate/routes.json` (`0644 root:wheel`).
-Keys live in `/etc/llm-keygate/keys/<route>.key` (`0640 root:_keygate`),
+Keys live in `/etc/llm-keygate/keys/<key_id>.key` (`0640 root:_keygate`),
 unreadable and undeletable by the interactive user or any AI coding agent.
 
 Zero third-party dependencies (Apple system Python 3.9+ stdlib only).
@@ -34,8 +34,10 @@ CONFIG_PATH = os.environ.get("LLM_KEYGATE_CONFIG", cfg_mod.DEFAULT_CONFIG_PATH)
 KEY_DIR = os.environ.get("LLM_KEYGATE_KEY_DIR", cfg_mod.DEFAULT_KEY_DIR)
 CANARY_KEY_FILE = cfg_mod.CANARY_KEY_FILE
 
-MAX_REQ_BYTES = 10 * 1024 * 1024   # 10 MB
-MAX_RESP_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_REQ_BYTES = 10 * 1024 * 1024     # 10 MB
+MAX_RESP_BYTES = 20 * 1024 * 1024    # 20 MB (buffered responses)
+MAX_STREAM_BYTES = 50 * 1024 * 1024  # 50 MB (opt-in SSE streaming responses)
+STREAM_READ_CHUNK = 8192
 MIN_KEY_LEN = 16
 DEFAULT_TIMEOUT = 60
 MIN_TIMEOUT = 1
@@ -101,6 +103,27 @@ def make_upstream_connection(host: str, timeout: int):
     return http.client.HTTPSConnection(host, 443, timeout=timeout, context=ctx)
 
 
+def _canonicalize_query(raw_query: str, allowed_params: dict):
+    """Validate raw_query against allowed_params and return canonical sorted query string, or None."""
+    if not allowed_params or not raw_query:
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    if not pairs:
+        return None
+    seen_keys = set()
+    for k, v in pairs:
+        if k in seen_keys:
+            return None
+        seen_keys.add(k)
+        allowed_vals = allowed_params.get(k)
+        if not allowed_vals or v not in allowed_vals:
+            return None
+    return urllib.parse.urlencode(sorted(pairs))
+
+
 class KeygateHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_READ_TIMEOUT
@@ -133,7 +156,7 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
-    def _parse_exact_path(self):
+    def _parse_url_parts(self, *, allow_query: bool):
         raw_url = self.path or ""
         if not raw_url.startswith("/") or "\r" in raw_url or "\n" in raw_url or "\x00" in raw_url:
             self._send_json(400, {"error": "malformed request"})
@@ -142,17 +165,84 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
         if parsed.scheme or parsed.netloc:
             self._send_json(400, {"error": "malformed request"})
             return None
-        if parsed.query or "?" in raw_url or parsed.fragment or "#" in raw_url or ".." in parsed.path:
+        if parsed.fragment or "#" in raw_url or ".." in parsed.path:
             self._send_json(403, {"error": "route not allowed"})
             return None
-        return parsed.path
+        has_q = "?" in raw_url or bool(parsed.query)
+        if not allow_query and has_q:
+            self._send_json(403, {"error": "route not allowed"})
+            return None
+        return parsed.path, parsed.query, has_q
+
+    def _write_chunk(self, data: bytes) -> None:
+        if not data:
+            return
+        self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        self.wfile.flush()
+
+    def _stream_sse_response(self, resp, status: int, resp_headers: list, api_key: str, path: str, route_name: str):
+        """Stream SSE upstream response in HTTP/1.1 chunked encoding with cross-chunk key redaction."""
+        key_bytes = api_key.encode("utf-8")
+        overlap = max(len(key_bytes) - 1, 0)
+        read_fn = getattr(resp, "read1", resp.read)
+
+        log(f"POST {path} ({route_name}) -> {status} (stream)")
+        pending = b""
+        total_bytes = 0
+        try:
+            self.send_response(status)
+            for k, v in resp_headers:
+                if k.lower() in STRIPPED_RESP_HEADERS or k.lower() == "cache-control":
+                    continue
+                v_clean = v.replace(api_key, "[REDACTED]")
+                if has_bad_header_chars(k) or has_bad_header_chars(v_clean):
+                    continue
+                self.send_header(k, v_clean)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+
+            while True:
+                chunk = read_fn(STREAM_READ_CHUNK)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_STREAM_BYTES:
+                    log(f"POST {path} ({route_name}) stream aborted (exceeded {MAX_STREAM_BYTES} bytes)")
+                    # Abort without emitting held overlap tail or terminating 0-chunk
+                    self.close_connection = True
+                    return
+                buf = (pending + chunk).replace(key_bytes, b"[REDACTED]")
+                if overlap > 0:
+                    if len(buf) > overlap:
+                        emit, pending = buf[:-overlap], buf[-overlap:]
+                    else:
+                        emit, pending = b"", buf
+                else:
+                    emit, pending = buf, b""
+                if emit:
+                    self._write_chunk(emit)
+            if pending:
+                final = pending.replace(key_bytes, b"[REDACTED]")
+                self._write_chunk(final)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (socket.timeout, TimeoutError):
+            log(f"POST {path} ({route_name}) stream aborted (upstream timeout)")
+            self.close_connection = True
+        except (OSError, http.client.HTTPException, ssl.SSLError, ValueError):
+            log(f"POST {path} ({route_name}) stream aborted (stream error)")
+            self.close_connection = True
 
     def do_GET(self):
         if not self._check_host_and_origin():
             return
-        path = self._parse_exact_path()
-        if path is None:
+        parts = self._parse_url_parts(allow_query=False)
+        if parts is None:
             return
+        path, _, _ = parts
 
         key_dir = self.server.key_dir
         routes = self.server.routes
@@ -189,9 +279,10 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_host_and_origin():
             return
-        path = self._parse_exact_path()
-        if path is None:
+        parts = self._parse_url_parts(allow_query=True)
+        if parts is None:
             return
+        path, raw_query, has_q = parts
 
         entry = self.server.path_to_route.get(path)
         if entry is None:
@@ -199,6 +290,16 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(403, {"error": "route not allowed"})
             return
         route_name, cfg = entry
+
+        # Enforce strict per-route query-parameter allowlist (zero raw passthrough)
+        upstream_target = cfg["upstream_path"]
+        if has_q:
+            canonical_qs = _canonicalize_query(raw_query, cfg.get("allowed_query_params") or {})
+            if canonical_qs is None:
+                log(f"BLOCKED POST {path} disallowed query -> 403")
+                self._send_json(403, {"error": "query parameter not allowed"})
+                return
+            upstream_target = f"{cfg['upstream_path']}?{canonical_qs}"
 
         # Reject Transfer-Encoding and duplicate/missing/invalid Content-Length (smuggling defense)
         if self.headers.get_all("Transfer-Encoding"):
@@ -265,15 +366,26 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
         conn = None
         try:
             conn = make_upstream_connection(cfg["upstream_host"], timeout)
-            conn.request("POST", cfg["upstream_path"], body=body, headers=upstream_headers)
+            conn.request("POST", upstream_target, body=body, headers=upstream_headers)
             resp = conn.getresponse()
+            status = resp.status
+            resp_headers = resp.getheaders()
+            ct_val = ""
+            for hk, hv in resp_headers:
+                if hk.lower() == "content-type":
+                    ct_val = hv
+                    break
+            media_type = ct_val.split(";", 1)[0].strip().lower()
+
+            if cfg.get("stream") and media_type == "text/event-stream":
+                self._stream_sse_response(resp, status, resp_headers, api_key, path, route_name)
+                return
+
             raw_resp = resp.read(MAX_RESP_BYTES + 1)
             if len(raw_resp) > MAX_RESP_BYTES:
                 log(f"POST {path} -> 502 (upstream response too large)")
                 self._send_json(502, {"error": "upstream response too large"})
                 return
-            status = resp.status
-            resp_headers = resp.getheaders()
         except (socket.timeout, TimeoutError):
             log(f"POST {path} -> 504 (upstream timeout)")
             self._send_json(504, {"error": "upstream timeout"})
@@ -348,7 +460,6 @@ class KeygateServer(http.server.ThreadingHTTPServer):
                 b"Connection: close\r\n\r\n" + body
             )
             try:
-                request.settimeout(2)
                 request.sendall(resp)
             except OSError:
                 pass
@@ -357,8 +468,9 @@ class KeygateServer(http.server.ThreadingHTTPServer):
             return
         try:
             super().process_request(request, client_address)
-        except BaseException:
+        except Exception:
             self._concurrency_sem.release()
+            self.shutdown_request(request)
             raise
 
     def process_request_thread(self, request, client_address):
@@ -370,33 +482,27 @@ class KeygateServer(http.server.ThreadingHTTPServer):
 
 def main() -> int:
     try:
-        loaded = cfg_mod.load_config(CONFIG_PATH)
+        cfg = cfg_mod.load_config(CONFIG_PATH)
     except cfg_mod.ConfigError as exc:
-        log(f"FATAL: invalid config {CONFIG_PATH}: {exc}")
+        log(f"FATAL config error: {exc}")
         return 1
 
-    try:
-        port = cfg_mod.resolve_port(CONFIG_PATH)
-    except cfg_mod.ConfigError as exc:
-        log(f"FATAL: {exc}")
-        return 1
+    port = cfg["port"]
+    routes = cfg["routes"]
+    server = KeygateServer((BIND_HOST, port), KeygateHandler, routes=routes, key_dir=KEY_DIR)
 
-    server = KeygateServer((BIND_HOST, port), KeygateHandler, routes=loaded["routes"], key_dir=KEY_DIR)
+    def _handle_sig(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
-    def _stop(_signum, _frame):
-        log("Received shutdown signal, exiting")
-        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
 
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
-
-    log(f"Listening on http://{BIND_HOST}:{server.server_port} (routes: {', '.join(sorted(loaded['routes']))})")
+    log(f"listening on http://{BIND_HOST}:{port} (routes={len(routes)})")
     try:
         server.serve_forever()
-    except SystemExit:
-        pass
     finally:
         server.server_close()
+        log("stopped")
     return 0
 
 

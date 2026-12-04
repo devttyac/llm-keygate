@@ -32,7 +32,7 @@ def _valid_config():
 
 
 def test_example_configs_validate():
-    for name in ("routes.anthropic.json", "routes.multi-provider.json"):
+    for name in ("routes.anthropic.json", "routes.multi-provider.json", "routes.claude-code.json"):
         path = REPO_ROOT / "examples" / name
         cfg = cfg_mod.load_config(str(path))
         assert cfg["port"] == 4195
@@ -229,3 +229,86 @@ def test_cli_modes():
         [py, "-I", script, "--key-file", cfg_path, "nonexistent"], capture_output=True, text=True
     )
     assert r5.returncode == 2
+
+    # v1.1 CLI modes on shared-key_id claude-code config
+    cc_path = str(REPO_ROOT / "examples" / "routes.claude-code.json")
+    r6 = subprocess.run([py, "-I", script, "--list-keys", cc_path], capture_output=True, text=True)
+    assert r6.returncode == 0
+    assert r6.stdout.strip().splitlines() == ["anthropic"]
+
+    r7 = subprocess.run([py, "-I", script, "--key-file", cc_path, "anthropic"], capture_output=True, text=True)
+    assert r7.returncode == 0
+    assert r7.stdout.strip() == "anthropic.key"
+
+    r8 = subprocess.run(
+        [py, "-I", script, "--key-file", cc_path, "anthropic-count-tokens"], capture_output=True, text=True
+    )
+    assert r8.returncode == 0
+    assert r8.stdout.strip() == "anthropic.key"
+
+    r9 = subprocess.run([py, "-I", script, "--routes-for-key", cc_path, "anthropic"], capture_output=True, text=True)
+    assert r9.returncode == 0
+    assert r9.stdout.strip().splitlines() == ["anthropic-count-tokens", "anthropic-messages"]
+
+
+@pytest.mark.parametrize("bad_stream", ["true", 1, 0, None, []])
+def test_v11_rejects_non_bool_stream(bad_stream):
+    data = _valid_config()
+    data["routes"]["anthropic"]["stream"] = bad_stream
+    with pytest.raises(cfg_mod.ConfigError):
+        cfg_mod.validate_config(data)
+
+
+@pytest.mark.parametrize(
+    "bad_qp",
+    [
+        "beta=true",
+        {"bad name": ["true"]},
+        {"beta": []},
+        {"beta": ["a&b"]},
+        {"beta": ["a=b"]},
+        {"beta": ["a?b"]},
+        {"beta": ["a#b"]},
+        {"beta": ["a%20b"]},
+        {"beta": ["x" * 65]},
+        {f"p{i}": ["1"] for i in range(17)},
+    ],
+)
+def test_v11_rejects_bad_allowed_query_params(bad_qp):
+    data = _valid_config()
+    data["routes"]["anthropic"]["allowed_query_params"] = bad_qp
+    with pytest.raises(cfg_mod.ConfigError):
+        cfg_mod.validate_config(data)
+
+
+def test_v11_shared_key_id_and_ambiguity_rejection():
+    data = _valid_config()
+    data["routes"]["anthropic"]["key_id"] = "shared-anth"
+    data["routes"]["anthropic-tokens"] = dict(data["routes"]["anthropic"])
+    data["routes"]["anthropic-tokens"]["path"] = "/v1/messages/count_tokens"
+    cfg = cfg_mod.validate_config(data)
+    assert cfg["routes"]["anthropic"]["key_file"] == "shared-anth.key"
+    assert cfg["routes"]["anthropic-tokens"]["key_file"] == "shared-anth.key"
+
+    # Cross-route ambiguity: route 'alpha' has key_id 'beta', while route 'beta' has key_id 'gamma'
+    ambig = _valid_config()
+    ambig["routes"] = {
+        "alpha": {
+            "path": "/v1/alpha",
+            "upstream_host": "api.anthropic.com",
+            "upstream_path": "/v1/messages",
+            "auth_header": "x-api-key",
+            "auth_prefix": "",
+            "key_id": "beta",
+        },
+        "beta": {
+            "path": "/v1/beta",
+            "upstream_host": "api.openai.com",
+            "upstream_path": "/v1/chat/completions",
+            "auth_header": "authorization",
+            "auth_prefix": "Bearer ",
+            "key_id": "gamma",
+        },
+    }
+    with pytest.raises(cfg_mod.ConfigError):
+        cfg_mod.validate_config(ambig)

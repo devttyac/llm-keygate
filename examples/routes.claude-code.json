@@ -1,0 +1,29 @@
+{
+  "port": 4195,
+  "routes": {
+    "anthropic-messages": {
+      "path": "/v1/messages",
+      "upstream_host": "api.anthropic.com",
+      "upstream_path": "/v1/messages",
+      "auth_header": "x-api-key",
+      "auth_prefix": "",
+      "key_id": "anthropic",
+      "stream": true,
+      "allowed_query_params": {
+        "beta": ["true"]
+      }
+    },
+    "anthropic-count-tokens": {
+      "path": "/v1/messages/count_tokens",
+      "upstream_host": "api.anthropic.com",
+      "upstream_path": "/v1/messages/count_tokens",
+      "auth_header": "x-api-key",
+      "auth_prefix": "",
+      "key_id": "anthropic",
+      "stream": false,
+      "allowed_query_params": {
+        "beta": ["true"]
+      }
+    }
+  }
+}

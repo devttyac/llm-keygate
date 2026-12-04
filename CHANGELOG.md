@@ -2,6 +2,14 @@
 
 All notable changes to `llm-keygate` are documented in this file.
 
+## [1.1.0] - 2026-12-04
+
+### Added
+- **Opt-in SSE streaming passthrough (`src/server.py`, `src/config.py`):** Per-route `"stream": true` (default `false`) streams `text/event-stream` upstream responses in HTTP/1.1 chunked encoding using `read1()` with rolling overlap-buffer key redaction (`len(key_bytes) - 1`) across chunk boundaries, 50 MB stream cap (`MAX_STREAM_BYTES`), per-read timeout abort without emitting held tail bytes, and buffered fallback for non-SSE responses.
+- **Strict per-route query-parameter allowlist (`src/config.py`, `src/server.py`):** Optional `"allowed_query_params"` mapping exact parameter names to exact allowed value lists (e.g., `{"beta": ["true"]}`); canonicalizes and sorts allowed parameters via `urlencode` with zero raw passthrough and rejects duplicate, unknown, malformed, or bare `?` queries with `403`.
+- **Shared `key_id` across multi-endpoint providers (`src/config.py`, `scripts/set-key.sh`, `scripts/install.sh`):** Optional `"key_id"` lets multiple endpoints of one provider share a single locked `.key` file; added `config.py --list-keys` and `--routes-for-key`; `set-key.sh` accepts either a `key_id` or `route_id` and verifies `/health` across all backing routes.
+- **Claude Code CLI turnkey config (`examples/routes.claude-code.json`):** Ready-to-use config for `/v1/messages` (streaming + `?beta=true`) and `/v1/messages/count_tokens` sharing `key_id: "anthropic"`.
+
 ## [1.0.0] - 2026-12-04
 
 ### Added

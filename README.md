@@ -41,7 +41,7 @@ When deploying the same app to production, leave the Base URL at the provider's 
 ### What About AI CLIs and IDEs?
 
 - **Protecting your keys *from* CLIs and IDEs (works for all tools today):** Even when Claude Code, Codex CLI, Antigravity, or Cursor use their own subscription/OAuth login, keeping your personal API keys in `llm-keygate` prevents any of them from reading or exfiltrating your keys while they edit code or run shell commands.
-- **Routing a CLI or IDE's own BYOK traffic through `llm-keygate`:** Works for tools that accept a custom Base URL and do not require live SSE streaming. Note that `v1.0` buffers responses to guarantee byte-level key redaction (`L5` in [SECURITY.md](SECURITY.md)) and enforces exact paths from `routes.json`, so interactive streaming-only IDEs are better suited for a future streaming-enabled release.
+- **Routing a CLI or IDE's own BYOK traffic through `llm-keygate`:** Supported in `v1.1` for interactive streaming CLIs (including **Claude Code CLI** in API-key mode) via opt-in SSE streaming (`"stream": true`), per-route query-parameter allowlists (`"allowed_query_params"`), and shared `key_id` across multiple endpoints of one provider. See [Claude Code CLI](#claude-code-cli-anthropic-api-key-mode-non-oauth) below.
 
 ---
 
@@ -91,8 +91,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model, accepted limits (`L1`â
 
 ## Platform Support & Roadmap
 
-- **v1.0 (Current):** macOS (`launchd` + `dscl`, Apple `/usr/bin/python3` 3.9+).
-- **v1.1 (Planned):** Linux `systemd` support (dedicated system user, `systemd` service unit with `DynamicUser`/`ProtectSystem=strict`, and Linux installer/uninstaller). Linux `systemd` support is intentionally deferred from v1.0 so the macOS architecture ships cleanly and thoroughly verified first.
+- **v1.1 (Current):** macOS (`launchd` + `dscl`, Apple `/usr/bin/python3` 3.9+) with opt-in SSE streaming passthrough (cross-chunk key redaction), per-route query-parameter allowlists, shared `key_id` across provider endpoints, and turnkey Claude Code CLI (API-key mode) support.
+- **v1.2 (Planned):** Linux `systemd` support (dedicated system user, `systemd` service unit with `ProtectSystem=strict`, and Linux installer/uninstaller). Linux `systemd` support is intentionally deferred to `v1.2` so `v1.1` interactive CLI/IDE streaming support ships first.
 
 ---
 
@@ -185,6 +185,9 @@ Validation rules enforced fail-closed by `src/config.py`:
 - `upstream_path`: starts with `/`, no `..`, `?`, `#`, or control characters.
 - `auth_header`: lowercase allowlist only (`x-api-key`, `authorization`, `x-goog-api-key`, `api-key`, `x-auth-token`).
 - `auth_prefix`: printable ASCII string, max 32 characters.
+- `key_id` *(optional, default: route ID)*: share one locked key file across multiple endpoints of the same provider (same strict ID validation as route IDs).
+- `stream` *(optional, boolean, default: `false`)*: enable HTTP/1.1 chunked SSE streaming passthrough with rolling overlap-buffer key redaction and a 50 MB stream cap.
+- `allowed_query_params` *(optional, object, default: `{}`)*: exact allowlist of query-parameter names and allowed values (e.g., `{"beta": ["true"]}`); any unlisted, duplicate, or malformed query parameter is rejected with `403`.
 - Unknown top-level or per-route keys are rejected.
 
 To update routes after install, re-run `install.sh --config /path/to/your-routes.json`.
@@ -218,40 +221,25 @@ Because `llm-keygate` maps exact fixed paths (`/v1/anthropic` -> `/v1/messages`,
 
 ### Claude Code CLI (Anthropic API Key Mode, Non-OAuth)
 
-If you use Claude Code with an Anthropic API key (rather than OAuth) and want to keep your real `ANTHROPIC_API_KEY` out of your shell environment, the routing pattern is:
+If you use Claude Code with an Anthropic API key (rather than OAuth) and want to keep your real `ANTHROPIC_API_KEY` out of your shell environment, `v1.1` includes a ready-to-use config ([examples/routes.claude-code.json](examples/routes.claude-code.json)) with SSE streaming, `?beta=true` allowlisting, and shared `key_id: "anthropic"` across `/v1/messages` and `/v1/messages/count_tokens`:
 
-1. **Add an exact `/v1/messages` route to `routes.json`** (and install it via `install.sh --config /path/to/routes.json`):
+1. **Install with the Claude Code route config:**
 
-```json
-{
-  "port": 4195,
-  "routes": {
-    "anthropic": {
-      "path": "/v1/messages",
-      "upstream_host": "api.anthropic.com",
-      "upstream_path": "/v1/messages",
-      "auth_header": "x-api-key",
-      "auth_prefix": ""
-    }
-  }
-}
+```bash
+/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh --config ./examples/routes.claude-code.json
 ```
 
-2. **Store your real Anthropic API key** in Terminal.app:
+2. **Store your real Anthropic API key once** in Terminal.app (shared by both `/v1/messages` and `/v1/messages/count_tokens`):
 
 ```bash
 /usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh anthropic
 ```
 
-3. **Launch with a placeholder key and local Base URL** (`llm-keygate` strips the placeholder `x-api-key` header and injects the real key from `/etc/llm-keygate/keys/anthropic.key`):
+3. **Launch Claude Code with a placeholder key and local Base URL** (`llm-keygate` strips the placeholder `x-api-key` header and injects the real key from `/etc/llm-keygate/keys/anthropic.key`):
 
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:4195 ANTHROPIC_API_KEY=managed-by-keygate NO_PROXY=127.0.0.1,localhost claude
 ```
-
-> **Important `v1.0` compatibility note:** Full interactive Claude Code CLI sessions rely on **SSE streaming** and may append query parameters such as `/v1/messages?beta=true` or call auxiliary endpoints (such as `/v1/messages/count_tokens`). In `v1.0`, `llm-keygate` intentionally **buffers full responses** (to guarantee byte-level key redaction, see `L5` in [SECURITY.md](SECURITY.md)) and **rejects query strings** (`403`) on proxy routes. As a result:
-> - **Supported in `v1.0`:** Non-streaming Anthropic SDK calls, scripts, and automation tools targeting `POST /v1/messages` (no query string).
-> - **Not yet supported in `v1.0`:** Full interactive streaming Claude Code CLI sessions. SSE streaming passthrough and optional query-parameter allowlists are planned for a future release alongside Linux `systemd` support.
 
 ---
 

@@ -24,6 +24,7 @@ jobs:
         run: |
           /usr/bin/python3 -I src/config.py --validate examples/routes.anthropic.json
           /usr/bin/python3 -I src/config.py --validate examples/routes.multi-provider.json
+          /usr/bin/python3 -I src/config.py --validate examples/routes.claude-code.json
 
       - name: Syntax-check shell scripts
         run: |

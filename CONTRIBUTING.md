@@ -1,6 +1,6 @@
 # Contributing to `llm-keygate`
 
-Contributions that improve security, reliability, documentation, or cross-platform support (including the planned v1.1 Linux `systemd` port) are welcome.
+Contributions that improve security, reliability, documentation, or cross-platform support (including the planned v1.2 Linux `systemd` port) are welcome.
 
 ## Development Setup
 
@@ -27,6 +27,7 @@ Validate all example route configs:
 ```bash
 /usr/bin/python3 -I src/config.py --validate examples/routes.anthropic.json
 /usr/bin/python3 -I src/config.py --validate examples/routes.multi-provider.json
+/usr/bin/python3 -I src/config.py --validate examples/routes.claude-code.json
 ```
 
 ## Security PR Rules

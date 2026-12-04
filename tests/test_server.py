@@ -406,3 +406,171 @@ def test_bounded_concurrency_returns_503(tmp_path, monkeypatch):
         release.set()
         srv.shutdown()
         srv.server_close()
+
+
+class ChunkedFakeResponse:
+    """Simulates a streaming HTTPResponse with read1() yielding controlled chunks."""
+
+    def __init__(self, chunks, status=200, headers=None):
+        self.status = status
+        self._chunks = list(chunks)
+        self._headers = headers or [("Content-Type", "text/event-stream; charset=utf-8")]
+
+    def read1(self, n=-1):
+        if not self._chunks:
+            return b""
+        return self._chunks.pop(0)
+
+    def read(self, n=-1):
+        data = b"".join(self._chunks)
+        self._chunks = []
+        return data if n < 0 else data[:n]
+
+    def getheaders(self):
+        return list(self._headers)
+
+
+def test_v11_sse_streaming_cross_chunk_redaction_and_non_sse_fallback(tmp_path, monkeypatch):
+    routes = cfg_mod.validate_config(
+        {
+            "port": 4195,
+            "routes": {
+                "anthropic-messages": {
+                    "path": "/v1/messages",
+                    "upstream_host": "api.anthropic.com",
+                    "upstream_path": "/v1/messages",
+                    "auth_header": "x-api-key",
+                    "auth_prefix": "",
+                    "key_id": "anthropic",
+                    "stream": True,
+                    "allowed_query_params": {"beta": ["true"]},
+                },
+                "anthropic-tokens": {
+                    "path": "/v1/messages/count_tokens",
+                    "upstream_host": "api.anthropic.com",
+                    "upstream_path": "/v1/messages/count_tokens",
+                    "auth_header": "x-api-key",
+                    "auth_prefix": "",
+                    "key_id": "anthropic",
+                    "stream": False,
+                    "allowed_query_params": {"beta": ["true"]},
+                },
+            },
+        }
+    )["routes"]
+
+    secret = "dummy-split-secret-key-0123456789abcdef"
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    (key_dir / "anthropic.key").write_text(secret + "\n", encoding="utf-8")
+
+    # Split the secret right across two SSE chunks to verify rolling overlap redaction
+    split_at = len(secret) // 2
+    chunks = [
+        b"event: message_start\ndata: {\"prefix\":\"" + secret[:split_at].encode("utf-8"),
+        secret[split_at:].encode("utf-8") + b"\"}\n\n",
+        b"event: message_stop\ndata: {}\n\n",
+    ]
+    recorder = {}
+    fake_sse = ChunkedFakeResponse(
+        chunks,
+        headers=[
+            ("Content-Type", "text/event-stream; charset=utf-8"),
+            ("X-Echo", f"hdr={secret}"),
+        ],
+    )
+    monkeypatch.setattr(
+        srv_mod,
+        "make_upstream_connection",
+        lambda host, timeout: FakeConnection(recorder, response=fake_sse),
+    )
+
+    srv = srv_mod.KeygateServer(("127.0.0.1", 0), srv_mod.KeygateHandler, routes=routes, key_dir=str(key_dir))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_port
+
+        # 1. Allowed query param ?beta=true + SSE streaming + cross-chunk redaction
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1/messages?beta=true", body=b"{}", headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+
+        assert resp.status == 200
+        assert recorder["path"] == "/v1/messages?beta=true"
+        assert hdrs.get("transfer-encoding") == "chunked"
+        assert hdrs.get("cache-control") == "no-cache"
+        assert secret.encode() not in body
+        assert b"[REDACTED]" in body
+        assert b"event: message_stop" in body
+        assert secret not in hdrs.get("x-echo", "")
+        assert "[REDACTED]" in hdrs.get("x-echo", "")
+
+        # 2. Disallowed query params -> 403 (bare ?, unknown param, bad value, duplicate, fragment, GET /health?beta=true)
+        for bad_url in (
+            "/v1/messages?",
+            "/v1/messages?evil=1",
+            "/v1/messages?beta=false",
+            "/v1/messages?beta=true&beta=true",
+            "/v1/messages?beta=true#frag",
+        ):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("POST", bad_url, body=b"{}", headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            assert r.status == 403, f"expected 403 for {bad_url}, got {r.status}"
+
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/health?beta=true")
+        r = c.getresponse()
+        r.read()
+        c.close()
+        assert r.status == 403
+
+        # 3. Shared key_id works on second endpoint (/v1/messages/count_tokens) and non-SSE fallback on stream:true
+        monkeypatch.setattr(
+            srv_mod,
+            "make_upstream_connection",
+            lambda host, timeout: FakeConnection(
+                recorder, response=FakeResponse(status=400, body=b'{"error":"bad"}')
+            ),
+        )
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("POST", "/v1/messages", body=b"{}", headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        b_err = r.read()
+        c.close()
+        assert r.status == 400
+        assert b_err == b'{"error":"bad"}'
+        assert r.getheader("Content-Length") == str(len(b_err))
+
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("POST", "/v1/messages/count_tokens?beta=true", body=b"{}", headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        r.read()
+        c.close()
+        assert r.status == 400
+        assert recorder["headers"]["x-api-key"] == secret
+
+        # 4. Mid-stream MAX_STREAM_BYTES cap aborts cleanly without leaking tail or sending 0-chunk
+        monkeypatch.setattr(srv_mod, "MAX_STREAM_BYTES", 20)
+        huge_sse = ChunkedFakeResponse([b"0123456789", b"0123456789", secret.encode("utf-8")])
+        monkeypatch.setattr(
+            srv_mod,
+            "make_upstream_connection",
+            lambda host, timeout: FakeConnection(recorder, response=huge_sse),
+        )
+        raw_stream = _raw_http(
+            port,
+            f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}".encode(),
+        )
+        assert b"HTTP/1.1 200" in raw_stream
+        assert secret.encode() not in raw_stream
+        assert not raw_stream.endswith(b"0\r\n\r\n")
+    finally:
+        srv.shutdown()
+        srv.server_close()

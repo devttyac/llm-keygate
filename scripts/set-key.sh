@@ -2,7 +2,7 @@
 # Hardened key onboarding / rotation helper for llm-keygate.
 # Reads allowed routes and key filenames dynamically from root-owned /etc/llm-keygate/routes.json.
 # Run in Terminal.app ONLY with:
-#   /usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh <route-id>
+#   /usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh <key-id-or-route-id>
 
 set -u
 set -o pipefail
@@ -14,7 +14,7 @@ fail() { echo "STOP: $1" >&2; exit 2; }
 for v in $(compgen -e); do
   case "$v" in
     PWD|SHLVL|_|OLDPWD) ;;
-    *) fail "environment variable $v is set: run with /usr/bin/env -i /bin/bash --noprofile --norc $0 <route-id>" ;;
+    *) fail "environment variable $v is set: run with /usr/bin/env -i /bin/bash --noprofile --norc $0 <key-id-or-route-id>" ;;
   esac
 done
 export PATH=/usr/bin:/bin
@@ -27,10 +27,10 @@ USER_NAME="_keygate"
 PYTHON_BIN="/usr/bin/python3"
 
 if [ $# -ne 1 ]; then
-  echo "usage: set-key.sh <route-id>" >&2
+  echo "usage: set-key.sh <key-id-or-route-id>" >&2
   if [ -r "$ROUTES_FILE" ] && [ -r "$DIR/config.py" ]; then
-    echo "configured routes:" >&2
-    "$PYTHON_BIN" -I -B "$DIR/config.py" --list-routes "$ROUTES_FILE" >&2 || true
+    echo "configured key IDs:" >&2
+    "$PYTHON_BIN" -I -B "$DIR/config.py" --list-keys "$ROUTES_FILE" >&2 || true
   fi
   exit 2
 fi
@@ -40,7 +40,9 @@ ROUTE="$1"
 [ -r "$ROUTES_FILE" ] || fail "missing routes config: $ROUTES_FILE"
 
 KEY_FILE=$("$PYTHON_BIN" -I -B "$DIR/config.py" --key-file "$ROUTES_FILE" "$ROUTE") \
-  || fail "unknown route '$ROUTE' in $ROUTES_FILE"
+  || fail "unknown route or key_id '$ROUTE' in $ROUTES_FILE"
+BACKING_ROUTES_RAW=$("$PYTHON_BIN" -I -B "$DIR/config.py" --routes-for-key "$ROUTES_FILE" "$ROUTE") \
+  || fail "could not resolve backing routes for '$ROUTE' in $ROUTES_FILE"
 PORT=$("$PYTHON_BIN" -I -B "$DIR/config.py" --port "$ROUTES_FILE") \
   || fail "could not read port from $ROUTES_FILE"
 
@@ -133,12 +135,16 @@ STATUS=""
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   STATUS=$("$PYTHON_BIN" -I -c 'import json, sys, urllib.request
 op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+targets = [t for t in sys.argv[2].splitlines() if t]
 try:
     with op.open(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=2) as r:
-        data = json.loads(r.read().decode("utf-8"))
-        print(data.get("routes", {}).get(sys.argv[2], {}).get("status", ""))
+        routes = json.loads(r.read().decode("utf-8")).get("routes", {})
+        if targets and all(routes.get(t, {}).get("status") == "present" for t in targets):
+            print("present")
+        else:
+            print("absent")
 except Exception:
-    pass' "$PORT" "$ROUTE")
+    pass' "$PORT" "$BACKING_ROUTES_RAW")
   if [ "$STATUS" = "present" ]; then
     echo "Stored $ROUTE ($KEYS_DIR/$KEY_FILE) — /health reports: present"
     exit 0

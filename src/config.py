@@ -24,6 +24,12 @@ REQUIRED_ROUTE_KEYS = frozenset({
     "auth_header",
     "auth_prefix",
 })
+OPTIONAL_ROUTE_KEYS = frozenset({
+    "key_id",
+    "stream",
+    "allowed_query_params",
+})
+ALLOWED_ROUTE_KEYS = REQUIRED_ROUTE_KEYS | OPTIONAL_ROUTE_KEYS
 ALLOWED_AUTH_HEADERS = frozenset({
     "x-api-key",
     "authorization",
@@ -33,8 +39,13 @@ ALLOWED_AUTH_HEADERS = frozenset({
 })
 RESERVED_PATHS = frozenset({"/health", "/v1/canary/status"})
 
-ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,63}$")
-HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+ROUTE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9/_-]{0,63}\Z")
+HOST_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+QUERY_PARAM_NAME_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,32}\Z")
+MAX_QUERY_PARAMS = 16
+MAX_QUERY_VALUES = 16
+MAX_QUERY_VALUE_LEN = 64
+FORBIDDEN_QUERY_VALUE_CHARS = frozenset({"&", "=", "?", "#", "%"})
 
 
 class ConfigError(ValueError):
@@ -46,13 +57,13 @@ def _has_control_chars(val: str) -> bool:
 
 
 def route_key_filename(route_id: str) -> str:
-    """Validate route_id and return its deterministic key filename (<id>.key).
+    """Validate route_id/key_id and return its deterministic key filename (<id>.key).
 
     Forbids '__', '//', '_/', '/_', leading/trailing '/', '..', and 'canary'
     so '/' -> '__' is strictly collision-free.
     """
     if not isinstance(route_id, str) or not ROUTE_ID_RE.match(route_id):
-        raise ConfigError(f"invalid route id: {route_id!r}")
+        raise ConfigError(f"invalid route/key id: {route_id!r}")
     if (
         route_id == "canary"
         or route_id.endswith("/")
@@ -62,7 +73,7 @@ def route_key_filename(route_id: str) -> str:
         or "/_" in route_id
         or ".." in route_id
     ):
-        raise ConfigError(f"forbidden pattern in route id: {route_id!r}")
+        raise ConfigError(f"forbidden pattern in route/key id: {route_id!r}")
     return route_id.replace("/", "__") + ".key"
 
 
@@ -111,6 +122,35 @@ def _validate_path(path: str, *, require_v1: bool, field: str) -> str:
     return path
 
 
+def _validate_allowed_query_params(raw: object, route_id: str) -> dict:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"route {route_id!r} allowed_query_params must be a JSON object")
+    if len(raw) > MAX_QUERY_PARAMS:
+        raise ConfigError(f"route {route_id!r} allowed_query_params exceeds max {MAX_QUERY_PARAMS} params")
+    normalized = {}
+    for pname, vals in raw.items():
+        if not isinstance(pname, str) or not QUERY_PARAM_NAME_RE.match(pname):
+            raise ConfigError(f"route {route_id!r} invalid query param name: {pname!r}")
+        if not isinstance(vals, list) or not vals or len(vals) > MAX_QUERY_VALUES:
+            raise ConfigError(
+                f"route {route_id!r} query param {pname!r} must have 1..{MAX_QUERY_VALUES} allowed values"
+            )
+        clean_vals = []
+        for v in vals:
+            if (
+                not isinstance(v, str)
+                or not v
+                or len(v) > MAX_QUERY_VALUE_LEN
+                or _has_control_chars(v)
+                or any(ch in FORBIDDEN_QUERY_VALUE_CHARS for ch in v)
+            ):
+                raise ConfigError(f"route {route_id!r} invalid allowed value for query param {pname!r}: {v!r}")
+            if v not in clean_vals:
+                clean_vals.append(v)
+        normalized[pname] = clean_vals
+    return normalized
+
+
 def validate_config(data: object) -> dict:
     """Validate parsed routes.json dict and return normalized config."""
     if not isinstance(data, dict):
@@ -129,23 +169,37 @@ def validate_config(data: object) -> dict:
 
     norm_routes = {}
     seen_paths = set()
-    seen_key_files = set()
+    seen_key_files = {}  # key_file -> key_id
 
     for route_id, entry in raw_routes.items():
-        key_file = route_key_filename(route_id)
-        if key_file in seen_key_files:
-            raise ConfigError(f"duplicate derived key filename {key_file!r} for route {route_id!r}")
-        seen_key_files.add(key_file)
+        # Always validate route_id itself even if key_id is overridden
+        route_key_filename(route_id)
 
         if not isinstance(entry, dict):
             raise ConfigError(f"route {route_id!r} must be a JSON object")
         keys = set(entry.keys())
         missing = REQUIRED_ROUTE_KEYS - keys
-        extra = keys - REQUIRED_ROUTE_KEYS
+        extra = keys - ALLOWED_ROUTE_KEYS
         if missing:
             raise ConfigError(f"route {route_id!r} missing required keys: {sorted(missing)}")
         if extra:
             raise ConfigError(f"route {route_id!r} has unknown keys: {sorted(extra)}")
+
+        key_id = entry.get("key_id", route_id)
+        key_file = route_key_filename(key_id)
+        if key_file in seen_key_files and seen_key_files[key_file] != key_id:
+            raise ConfigError(
+                f"duplicate derived key filename {key_file!r} for distinct key_ids "
+                f"{seen_key_files[key_file]!r} and {key_id!r}"
+            )
+        seen_key_files[key_file] = key_id
+
+        stream = entry.get("stream", False)
+        if not isinstance(stream, bool):
+            raise ConfigError(f"route {route_id!r} stream must be a boolean, got: {stream!r}")
+
+        raw_qp = entry.get("allowed_query_params", {})
+        allowed_query_params = _validate_allowed_query_params(raw_qp, route_id)
 
         path = _validate_path(entry["path"], require_v1=True, field=f"route {route_id!r} path")
         if path in seen_paths:
@@ -174,14 +228,41 @@ def validate_config(data: object) -> dict:
 
         norm_routes[route_id] = {
             "path": path,
+            "key_id": key_id,
             "key_file": key_file,
             "upstream_host": upstream_host,
             "upstream_path": upstream_path,
             "auth_header": auth_header,
             "auth_prefix": auth_prefix,
+            "stream": stream,
+            "allowed_query_params": allowed_query_params,
         }
 
+    # Prevent cross-route ambiguity: route A's route_id must not equal route B's key_id
+    # if route A itself uses a different key_id.
+    all_key_ids = {r["key_id"] for r in norm_routes.values()}
+    for rid, rcfg in norm_routes.items():
+        if rid in all_key_ids and rcfg["key_id"] != rid:
+            raise ConfigError(
+                f"ambiguous route_id {rid!r} matches another route's key_id while using key_id {rcfg['key_id']!r}"
+            )
+
     return {"port": port, "routes": norm_routes}
+
+
+def resolve_key_target(cfg: dict, identifier: str):
+    """Resolve a route_id or key_id to (key_id, key_file, [backing_route_ids]) or None."""
+    routes = cfg["routes"]
+    if identifier in routes:
+        target_key_id = routes[identifier]["key_id"]
+        target_key_file = routes[identifier]["key_file"]
+        backing = sorted(name for name, r in routes.items() if r["key_id"] == target_key_id)
+        return target_key_id, target_key_file, backing
+    backing = sorted(name for name, r in routes.items() if r["key_id"] == identifier)
+    if backing:
+        target_key_file = routes[backing[0]]["key_file"]
+        return identifier, target_key_file, backing
+    return None
 
 
 def load_config(path: str = DEFAULT_CONFIG_PATH) -> dict:
@@ -229,16 +310,31 @@ def _cli(argv: list) -> int:
         for name in sorted(cfg["routes"]):
             print(name)
         return 0
+    if len(argv) == 3 and argv[1] == "--list-keys":
+        cfg = load_config(argv[2])
+        for kid in sorted({r["key_id"] for r in cfg["routes"].values()}):
+            print(kid)
+        return 0
     if len(argv) == 4 and argv[1] == "--key-file":
         cfg = load_config(argv[2])
-        route_id = argv[3]
-        if route_id not in cfg["routes"]:
-            print(f"unknown route: {route_id}", file=sys.stderr)
+        resolved = resolve_key_target(cfg, argv[3])
+        if resolved is None:
+            print(f"unknown route or key_id: {argv[3]}", file=sys.stderr)
             return 2
-        print(cfg["routes"][route_id]["key_file"])
+        print(resolved[1])
+        return 0
+    if len(argv) == 4 and argv[1] == "--routes-for-key":
+        cfg = load_config(argv[2])
+        resolved = resolve_key_target(cfg, argv[3])
+        if resolved is None:
+            print(f"unknown route or key_id: {argv[3]}", file=sys.stderr)
+            return 2
+        for rname in resolved[2]:
+            print(rname)
         return 0
     print(
-        "usage: config.py --validate <file> | --port <file> | --list-routes <file> | --key-file <file> <route-id>",
+        "usage: config.py --validate <file> | --port <file> | --list-routes <file> | "
+        "--list-keys <file> | --key-file <file> <id> | --routes-for-key <file> <id>",
         file=sys.stderr,
     )
     return 2
