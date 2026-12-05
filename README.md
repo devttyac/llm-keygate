@@ -1,16 +1,22 @@
 # llm-keygate
 
-**OS-user API key isolation proxy for AI coding agents on macOS and Linux.**
+**Protect your AI API keys from theft and accidental leaks — on macOS and Linux.**
 
-`llm-keygate` keeps LLM API keys out of your shell environment, dotfiles, and project directories. Keys live in a `root`-owned directory (`/etc/llm-keygate/keys`, mode `0750 root:_keygate`) that neither your interactive login user nor any AI coding agent (Claude Code, Codex CLI, Antigravity, Cursor, Aider, or untrusted scripts) can read, list, or delete. Applications call a hardened localhost proxy (`127.0.0.1:4195`) that injects the provider API key on the wire over direct TLS to explicitly allowlisted HTTPS endpoints.
+Let your AI agents and apps use paid AI services without ever exposing your actual API keys. `llm-keygate` locks your keys in a separate system account that your agents cannot read, even when they browse the web, install packages, or run shell commands.
 
 ---
 
 ## Why `llm-keygate` Exists
 
-AI coding agents run with your interactive user's filesystem and shell permissions. Storing API keys in `~/.zshrc`, `~/.bashrc`, `.env`, or `~/.config/` means any prompt injection, compromised dependency, or over-eager shell command can read and exfiltrate your keys.
+When you use AI coding agents (Claude Code, Codex CLI, Antigravity, Cursor, Aider) or run third-party scripts, they operate with the same file and terminal access as your user account. If your API keys sit in `.env` files or shell profiles (`~/.zshrc`, `~/.bashrc`):
 
-Harness-specific deny rules (`permissions.deny`, sandbox profiles) are useful defense-in-depth, but they are per-tool and often do not cover shell subprocesses, MCP servers, or new agents. `llm-keygate` enforces key isolation at **Layer 1 (OS DAC permissions)** so the protection holds across every tool running under your login account on both **macOS (`launchd`)** and **Linux (`systemd`)**.
+- **A single prompt injection or malicious package** can quietly read and steal your paid API keys.
+- **Accidental leaks** happen when an agent prints environment variables, logs debug output, or commits a config file.
+- **App-level blocklists aren't enough** — each AI tool has its own permission rules, and shell subprocesses or MCP servers often bypass them.
+
+`llm-keygate` removes your real keys from your workspace entirely. Your apps talk to a local proxy (`127.0.0.1:4195`) with no key at all, and the proxy attaches the real key only when forwarding to the exact AI provider endpoints you approved.
+
+**Under the hood (for engineers):** Keys live in `/etc/llm-keygate/keys` (`0750 root:_keygate`), enforced by the macOS (`launchd`) and Linux (`systemd`) OS kernel at Layer 1 (DAC permissions) — so protection holds consistently across every CLI, IDE, script, and subprocess running under your login account.
 
 ---
 
