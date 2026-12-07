@@ -1,279 +1,292 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="llm-keygate architecture banner showing an AI coding agent sending keyless requests to 127.0.0.1:4195 while OS kernel DAC blocks direct reads of /etc/llm-keygate/keys/*.key, and the _keygate daemon injects real credentials over direct TLSv1.2+ to allowlisted provider APIs with buffered and SSE redaction." src="assets/hero-light.svg" width="840">
+</picture>
+
 # llm-keygate
 
-**Protect your AI API keys from theft and accidental leaks — on macOS and Linux.**
+**A localhost reverse proxy that isolates AI provider API keys from your user account and coding agents. Built for macOS and Linux developers, it locks raw secrets under a dedicated system user (`_keygate`) and injects credentials only on allowlisted `POST` routes.**
 
-Let your AI agents and apps use paid AI services without ever exposing your actual API keys. `llm-keygate` locks your keys in a separate system account that your agents cannot read, even when they browse the web, install packages, or run shell commands.
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/devttyac/llm-keygate/ci.yml?branch=main)](.github/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/devttyac/llm-keygate)](https://github.com/devttyac/llm-keygate/releases)
+[![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib-blue.svg)](#architecture)
 
----
+[Demo](#above-the-fold-demo) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Threat Model](#threat-model--verification) · [Contributing](#contributing)
 
-## Why `llm-keygate` Exists
-
-When you use AI coding agents (Claude Code, Codex CLI, Antigravity, Cursor, Aider) or run third-party scripts, they operate with the same file and terminal access as your user account. If your API keys sit in `.env` files or shell profiles (`~/.zshrc`, `~/.bashrc`):
-
-- **A single prompt injection or malicious package** can quietly read and steal your paid API keys.
-- **Accidental leaks** happen when an agent prints environment variables, logs debug output, or commits a config file.
-- **App-level blocklists aren't enough** — each AI tool has its own permission rules, and shell subprocesses or MCP servers often bypass them.
-
-`llm-keygate` removes your real keys from your workspace entirely. Your apps talk to a local proxy (`127.0.0.1:4195`) with no key at all, and the proxy attaches the real key only when forwarding to the exact AI provider endpoints you approved.
-
-**Under the hood (for engineers):** Keys live in `/etc/llm-keygate/keys` (`0750 root:_keygate`), enforced by the macOS (`launchd`) and Linux (`systemd`) OS kernel at Layer 1 (DAC permissions) — so protection holds consistently across every CLI, IDE, script, and subprocess running under your login account.
+</div>
 
 ---
 
-## How It Works
+## Above-the-Fold Demo
 
-Think of `llm-keygate` as a **locked safe paired with a selective local rerouter**:
+Reproducible terminal recording script: [assets/demo.tape](assets/demo.tape) — proves three isolation boundaries in sequence: kernel DAC blocks direct key reads (`cat /etc/llm-keygate/keys/canary.key` -> `Permission denied`), `doctor.py --all` verifies all four security checks (`RESULT: PASS`), and `GET /health` reports route key presence with zero secret echo.
 
-1. **Your keys are locked in a room your login account cannot enter.** `llm-keygate` runs in the background as its own dedicated system account (`_keygate`) and stores keys in `/etc/llm-keygate/keys/`. Your normal macOS or Linux login—and every AI agent, terminal, or script running under it—gets `Permission Denied` from the OS kernel itself if it tries to read, list, or delete those files.
-2. **`routes.json` acts as an administrator-locked address book.** You preset the exact provider endpoints allowed to use each key (for example, `anthropic.key` can only ever be sent to `https://api.anthropic.com/v1/messages`). Because `/etc/llm-keygate/routes.json` is owned by `root`, an AI agent cannot edit it to add an attacker's URL. Any request to an unlisted path is dropped immediately (`403 Forbidden`).
-3. **Your apps send keyless requests to `127.0.0.1:4195`.** `llm-keygate` does **not** intercept general internet traffic—it is opt-in per app. When an app you point to `127.0.0.1:4195` sends a request, `llm-keygate` checks `routes.json`, attaches the matching API key from the locked folder, forwards the request over HTTPS to the provider, and redacts (`[REDACTED]`) the key if the provider's response ever echoes it back (even across chunk boundaries on streaming routes).
+<details>
+<summary>Render the animated terminal recording locally with Charmbracelet VHS</summary>
 
-### Connecting Any App in 3 Steps
+After installing `llm-keygate` and [vhs](https://github.com/charmbracelet/vhs), generate `assets/demo.gif`:
 
-You do not need custom `llm-keygate` code inside your app—only a configurable API Base URL (which standard SDKs already support):
+```bash
+vhs assets/demo.tape
+```
 
-1. **Declare the provider endpoint in `routes.json`** (installed via `install.sh --config`), mapping a local path to the real upstream host and path.
-2. **Store the real key once** in an interactive terminal via `set-key.sh <key-id>`.
-3. **Point your app's Base URL to `http://127.0.0.1:4195`** and leave the API key blank (or use a dummy placeholder such as `managed-by-keygate`, which `llm-keygate` strips before injecting the real key).
+Commands executed by `assets/demo.tape`:
+1. `cat /etc/llm-keygate/keys/canary.key` — expected: `Permission denied` (`EACCES`, mode `0640 root:_keygate`)
+2. `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/doctor.py --all` — expected: `--intruder BLOCKED: READ-DENIED`, `--foreign-route BLOCKED: refused`, `--trusted-health PASS: present`, `python-chain PASS: root:wheel` (macOS) / `root:root` (Linux), `RESULT: PASS`
+3. `curl -sS http://127.0.0.1:4195/health` — expected: HTTP `200` JSON showing `status` (`ok`) and per-route `present`/`absent` status without echoing key material
 
-| Setting | Without `llm-keygate` | With `llm-keygate` (local dev) |
+</details>
+
+---
+
+## Why llm-keygate?
+
+AI coding agents and scripts read secrets from environment variables, `.env` files, and unlocked keychains. Any prompt injection or rogue script under your account can exfiltrate those credentials. `llm-keygate` locks keys in `0640 root:_keygate` storage and exposes only allowlisted HTTPS routes on `127.0.0.1:4195`.
+
+---
+
+## Key Features
+
+| Feature | What It Does | Why It Matters |
 |---|---|---|
-| **App Base URL** | `https://api.openai.com` | `http://127.0.0.1:4195` |
-| **App API Key** | Real secret in `.env` / shell | None or placeholder (`managed-by-keygate`) |
-| **Can AI agents read the key?** | Yes (same OS user) | No (`EACCES` enforced by macOS / Linux) |
+| **OS Key Isolation** | Stores keys `0640 root:_keygate` in `0750` `/etc/llm-keygate/keys/` | Users and agents receive `EACCES` |
+| **Stdlib Daemon** | Runs `/usr/bin/python3 -I -B` under `launchd` or `systemd` | Zero third-party packages; verified `root` chain |
+| **Route Allowlist** | Validates `/etc/llm-keygate/routes.json` hosts, auth headers, and queries | Blocks SSRF and unlisted endpoints |
+| **Hardened Proxy** | Enforces `127.0.0.1`, single `Host`, no `Origin`, `POST`-only | Prevents CSRF, DNS rebinding, and smuggling |
+| **SSE Redaction** | Streams `text/event-stream` with `[REDACTED]` overlap scrubbing | Strips reflected raw keys mid-stream |
 
-When deploying the same app to production, leave the Base URL at the provider's normal default and supply the key from your cloud secret manager—zero code changes required.
+---
 
-### What About AI CLIs and IDEs?
+## Quick Start
 
-- **Protecting your keys *from* CLIs and IDEs (works for all tools):** Even when Claude Code, Codex CLI, Antigravity, or Cursor use their own subscription/OAuth login, keeping your personal API keys in `llm-keygate` prevents any of them from reading or exfiltrating your keys while they edit code or run shell commands.
-- **Routing a CLI or IDE's own BYOK traffic through `llm-keygate`:** Supported for interactive streaming CLIs (including **Claude Code CLI** in API-key mode) via opt-in SSE streaming (`"stream": true`), per-route query-parameter allowlists (`"allowed_query_params"`), and shared `key_id` across multiple endpoints of one provider. See [Claude Code CLI](#claude-code-cli-anthropic-api-key-mode-non-oauth) below.
+Install `llm-keygate` (`v1.2.0`) on macOS or Linux in three verified steps using a clean environment (`env -i`):
+
+```bash
+# 1. Clone and install (default: examples/routes.anthropic.json)
+git clone https://github.com/devttyac/llm-keygate.git && cd llm-keygate
+# macOS (launchd):
+/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh
+# Linux (systemd):
+# /usr/bin/env -i /bin/bash --noprofile --norc ./scripts/linux/install.sh
+
+# 2. Store your provider API key interactively (never enters shell history or env)
+/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh anthropic
+
+# 3. Verify isolation and send a proxied request without any client-side secret
+/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --all
+/usr/bin/python3 -I examples/client_example.py
+```
+
+Pass `--config ./examples/routes.claude-code.json` or `--config ./examples/routes.multi-provider.json` during installation to load multi-endpoint or multi-provider routes.
+
+Expected `doctor.py --all` output (`root:wheel` on macOS, `root:root` on Linux):
+
+```text
+== llm-keygate doctor (--all)
+  [1/4] --intruder       BLOCKED: READ-DENIED
+  [2/4] --foreign-route  BLOCKED: refused
+  [3/4] --trusted-health PASS: present
+  [4/4] python-chain     PASS: root:wheel
+RESULT: PASS
+```
+
+When targeting `/v1/messages` under `examples/routes.claude-code.json` with an SDK or `curl`, pass a non-secret placeholder such as `managed-by-keygate`. The daemon strips the client auth header and injects the stored credential upstream.
 
 ---
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-    Agent["AI Coding Agent / Script\n(interactive macOS or Linux user)"] -->|"HTTP POST 127.0.0.1:4195\nno API key in env or request"| Proxy["llm-keygate Service\n(system user _keygate\nlaunchd on macOS / systemd on Linux\n/usr/bin/python3 -I -B)"]
-    Config["/etc/llm-keygate/routes.json\n0644 root"] --> Proxy
-    Keys["/etc/llm-keygate/keys/*.key\n0750 root:_keygate\n0640 per file"] -->|"read on demand"| Proxy
-    Agent -.->|"EACCES (OS-enforced)"| Keys
-    Proxy -->|"Direct HTTPS :443\ninjected auth header\nno env proxy, no redirects"| Upstream["Allowlisted LLM Provider\n(Anthropic, OpenAI, Gemini, ...)"]
+graph LR
+  accDescr: AI coding agent sends keyless HTTP POST requests to 127.0.0.1:4195 while kernel DAC blocks direct reads of /etc/llm-keygate/keys/*.key; the _keygate daemon validates Host, no-Origin, and header/query allowlists, injects credentials from 0640 keys over TLSv1.2+ to allowlisted providers, and returns buffered or cross-chunk SSE redacted responses.
+  Agent["AI Coding Agent"] -->|POST /v1/...| Guard["Host + Allowlist Guard"]
+  Agent -.->|EACCES Blocked| Keys["0640 Key Files"]
+  Guard --> Proxy["_keygate Daemon"]
+  Keys -->|Reads Secret| Proxy
+  Proxy -->|TLSv1.2+ HTTPSConnection| Upstream["Allowlisted Provider APIs"]
+  Upstream -->|Response / SSE| Redact["Buffered + SSE Redaction"]
+  Redact -->|"[REDACTED] Output"| Agent
 ```
+*Caption: Keyless requests traverse `127.0.0.1:4195` through the `_keygate` daemon (`Host`, no-`Origin`, and header/query allowlist enforcement) over direct `TLSv1.2+` while OS DAC (`0640 root:_keygate`) blocks direct key reads and buffered/cross-chunk SSE redaction strips accidental secret echoes.*
 
-### Core Properties
+`llm-keygate` separates configuration validation, HTTP request handling, and privileged OS lifecycle scripts into three zero-dependency layers:
 
-- **OS-level secret isolation (macOS & Linux):** Keys live in `/etc/llm-keygate/keys/` (`0750 root:_keygate`, files `0640 root:_keygate`). Your login user cannot read, list, or delete them without `sudo`.
-- **Root-owned, zero-dependency runtime:** Runs as dedicated system user `_keygate` via `launchd` (macOS) or hardened `systemd` (Linux: `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`, `journald`) using system `/usr/bin/python3 -I -B` (Python 3.9+ standard library only). No third-party packages or user-writable interpreters in the trust boundary.
-- **Config-file driven routes:** Routes live in `/etc/llm-keygate/routes.json` (`0644 root`) and are strictly schema-validated at install and startup. Add or change providers without touching Python code.
-- **Hardened HTTP reverse proxy:**
-  - Binds `127.0.0.1:<port>` only (default `4195`).
-  - Single `Host` allowlist (anti-DNS-rebinding) and `Origin` rejection (anti-CSRF).
-  - Exact `POST`-only route allowlist (anti-SSRF); foreign paths and unallowlisted query parameters return `403`.
-  - Allowlisted safe request headers only; strips any client-supplied auth header matching the route and all hop-by-hop headers.
-  - Rejects `Transfer-Encoding`, missing/duplicate/invalid `Content-Length`, and truncated request bodies (`400`).
-  - Enforces 10 MB request cap (`413`), 20 MB buffered response cap (`502`), 50 MB opt-in SSE stream cap, 30s client socket timeout, and 16-thread bounded concurrency (`503` on saturation).
-  - Direct TLSv1.2+ `HTTPSConnection` ignoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` with redirects disabled.
-  - Redacts exact key bytes from upstream response bodies (including across chunk boundaries on SSE streams via rolling overlap buffer) and headers before returning to the client.
+1. **Fail-Closed Route Schema (`src/config.py`):** Before the daemon binds, `config.py` validates `/etc/llm-keygate/routes.json` (`0644 root:wheel` on macOS, `0644 root:root` on Linux). Each route requires a `/v1/...` local path, a lowercase public DNS `upstream_host`, an `upstream_path`, one of five allowlisted `auth_header` names, and an `auth_prefix`. Optional fields let multiple endpoints share a single `key_id`, opt into SSE streaming (`stream: true`), or restrict query strings via exact `allowed_query_params` allowlists.
+2. **Hardened Localhost Proxy (`src/server.py`):** The daemon binds exclusively to `127.0.0.1` under `_keygate` using `/usr/bin/python3 -I -B`. It requires a single `Host` header (`127.0.0.1:<port>` or `localhost:<port>`), rejects any `Origin` header (`403`), restricts proxy routes to `POST`, rejects `Transfer-Encoding` (`400`), enforces `Content-Length` bounds (`10 MB` max request), and caps concurrency at 16 threads (`503` on saturation). Clients can pass `X-Keygate-Timeout` (`1..300` seconds, default `60`).
+3. **Direct TLS & Overlap Redaction:** For each valid request, `server.py` reads `/etc/llm-keygate/keys/<key_id>.key` on demand, strips client auth and hop-by-hop headers, opens a direct TLS 1.2+ connection to port `443` (ignoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and disabling redirects), and scrubs exact raw key bytes as `[REDACTED]` across buffered responses (`20 MB` max) and cross-chunk SSE streams (`50 MB` max).
 
----
+Operational health checks remain available without exposing secrets: `GET /health` reports per-route key presence (`present` or `absent`) alongside configured upstream hosts, and `GET /v1/canary/status` confirms `_keygate` can read `canary.key`. Logs record routes, status codes, and byte counts only—never keys or request payloads.
 
-## Platform Support
+<details>
+<summary>Route configuration schemas and example route books</summary>
 
-| Platform | Service Manager | Account Provisioning | Scripts | CI Verified |
-|---|---|---|---|---|
-| **macOS** | `launchd` (`com.devttyac.llm-keygate`) | `dscl` (`_keygate`, UID/GID `400..499`) | `scripts/{install,set-key,uninstall}.sh` | `macos-latest` |
-| **Linux** (Ubuntu, Debian, Fedora, Arch/CachyOS, etc.) | `systemd` (`llm-keygate.service`, full sandbox) | `groupadd`/`useradd --system` (`_keygate`) | `scripts/linux/{install,set-key,uninstall}.sh` | `ubuntu-latest` (unit + live `systemd` E2E) |
+| Example Config | Included Routes | Notes |
+|---|---|---|
+| [`examples/routes.anthropic.json`](examples/routes.anthropic.json) | `anthropic` (`POST /v1/anthropic`) | Default installer route book |
+| [`examples/routes.multi-provider.json`](examples/routes.multi-provider.json) | `anthropic`, `openai`, `gemini`, `openrouter` | Single-key-per-provider setup |
+| [`examples/routes.claude-code.json`](examples/routes.claude-code.json) | `anthropic-messages` (`POST /v1/messages`, `stream: true`, `?beta=true`), `anthropic-count-tokens` (`POST /v1/messages/count_tokens`) | Both routes share `key_id: "anthropic"` |
 
----
+- **Top-level keys:** `port` (integer `1024..65535`, default `4195`) and non-empty `routes` object.
+- **Allowed `auth_header` values:** `x-api-key`, `authorization`, `x-goog-api-key`, `api-key`, `x-auth-token`.
+- **Reserved paths:** `/health` and `/v1/canary/status` cannot be overridden by configured routes.
 
-## Threat Model Summary
+</details>
 
-| Threat | Mitigation |
+<details>
+<summary>CLI flags (src/config.py and src/doctor.py)</summary>
+
+| Command | Purpose |
 |---|---|
-| Agent or script reads key files directly | `/etc/llm-keygate/keys/` is `0750 root:_keygate`; interactive user receives `EACCES`. |
-| Agent scrapes keys from environment variables | Keys are never exported to the user's shell or process environment. |
-| SSRF to arbitrary hosts via proxy | Exact route allowlist in root-owned `routes.json`; `upstream_host` forbids IPs, `localhost`, ports, and paths; HTTPS 443 only; redirects disabled. |
-| Key reflection via upstream error/echo | Exact key bytes are replaced with `[REDACTED]` in response bodies (including across SSE chunks) and headers. |
-| Browser CSRF or DNS rebinding to localhost | Rejects any request with an `Origin` header; enforces exact single `Host: 127.0.0.1:<port>` or `localhost:<port>`. |
-| Request smuggling or resource exhaustion | Rejects `Transfer-Encoding` and malformed `Content-Length`; 10 MB / 20 MB / 50 MB caps; 30s client timeout; 16-thread concurrency semaphore. |
-| Compromised user Python or PATH hijack | Installer verifies root ownership across `/usr/bin/python3` symlink chain; scripts require clean `env -i` execution. |
+| `/usr/bin/python3 -I src/config.py --validate <file>` | Validate schema and print `OK port=... routes=...` |
+| `/usr/bin/python3 -I src/config.py --port <file>` | Print configured port |
+| `/usr/bin/python3 -I src/config.py --list-routes <file>` | List configured route IDs |
+| `/usr/bin/python3 -I src/config.py --list-keys <file>` | List distinct `key_id` targets |
+| `/usr/bin/python3 -I src/config.py --key-file <file> <id>` | Resolve route or `key_id` to `<key_id>.key` filename |
+| `/usr/bin/python3 -I src/config.py --routes-for-key <file> <id>` | List all routes backed by a `key_id` |
+| `/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --intruder` | Assert `canary.key` read returns `PermissionError` (exit `1` when blocked) |
+| `/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --foreign-route` | Assert `POST /v1/unregistered` returns `403` (exit `1` when blocked) |
+| `/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --trusted-health` | Assert `GET /v1/canary/status` returns `200 {"status": "present"}` |
+| `/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --all` | Run all three checks plus `root:wheel` / `root:root` Python chain check (`--port`, `--config`, `--canary-path` optional) |
 
-See [SECURITY.md](SECURITY.md) for the full threat model, accepted limits (`L1`–`L9`), `systemd` sandboxing details, and why macOS Keychain alone is insufficient for ad-hoc CLI tools.
+</details>
+
+<details>
+<summary>HTTP endpoints, request limits, and headers</summary>
+
+| Endpoint / Control | Behavior |
+|---|---|
+| `GET /health` | Returns `200` JSON listing each route's `upstream`, key presence (`present` / `absent`), and `canary` status |
+| `GET /v1/canary/status` | Returns `200 {"status":"present"}` when `canary.key` is readable by `_keygate`, else `503 {"status":"absent"}` |
+| `POST /v1/...` | Proxies configured route only; rejects `GET`, unregistered paths, or disallowed queries (`403`), `Origin` headers (`403`), `Transfer-Encoding` (`400`), or invalid `Content-Length` (`400`) |
+| `X-Keygate-Timeout` | Optional integer timeout in seconds (`1..300`, default `60`); out-of-range or non-integer values return `400` |
+| Payload & concurrency limits | `10 MB` max request body (`413`), `20 MB` max buffered response (`502`), `50 MB` max SSE stream, `30s` client read timeout, `16` concurrent threads (`503` on saturation) |
+| Forwarded request headers | `content-type`, `accept`, `anthropic-version`, `anthropic-beta`, `openai-beta`, `http-referer`, `x-title` (excluding the route's `auth_header`) |
+
+</details>
+
+<details>
+<summary>Environment variables</summary>
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_KEYGATE_CONFIG` | `/etc/llm-keygate/routes.json` | Override config file path read by `server.py` |
+| `LLM_KEYGATE_KEY_DIR` | `/etc/llm-keygate/keys` | Override key directory read by `server.py` |
+| `LLM_KEYGATE_PORT` | `4195` (or `routes.json` `port`) | Override port in `doctor.py` (`--port > LLM_KEYGATE_PORT > routes.json > 4195`) and `examples/client_example.py` |
+
+</details>
+
+<details>
+<summary>Client and Claude Code integration</summary>
+
+After installing with `--config ./examples/routes.claude-code.json` and storing your key via `set-key.sh anthropic`, launch Claude Code against the localhost proxy:
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:4195 ANTHROPIC_API_KEY=managed-by-keygate claude
+```
+
+Minimal `curl` verification against `examples/routes.claude-code.json`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:4195/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"claude-3-5-haiku-latest","max_tokens":64,"messages":[{"role":"user","content":"Reply with OK."}]}'
+```
+
+For Python `urllib` clients, bypass ambient `HTTP_PROXY`/`HTTPS_PROXY` variables with `urllib.request.ProxyHandler({})` as demonstrated in [`examples/client_example.py`](examples/client_example.py).
+
+</details>
 
 ---
 
-## Quick Start (~3 minutes)
+## Threat Model & Verification
 
-### 1. Clone the repository
+`llm-keygate` stops raw credential exfiltration; it does not prevent prompt injection or authorized API quota consumption by local processes under your user account (`L1`), and it targets single-user workstations (`L7`). It enforces kernel discretionary access control (DAC) and hardened lifecycle scripts rather than application-level wrappers. Installers and key scripts require clean-environment invocation (`/usr/bin/env -i /bin/bash --noprofile --norc`), verify an interactive TTY and absence of macOS sandboxing (`sandbox_check`), verify every symlink hop of `/usr/bin/python3` is owned by `root`, display SHA-256 file fingerprints before `sudo`, write keys atomically into `0750`/`0640` storage, and revoke cached `sudo` credentials on exit (`sudo -k`). On Linux, `llm-keygate.service` adds strict `systemd` confinement (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`).
 
-```bash
-git clone https://github.com/devttyac/llm-keygate.git
-cd llm-keygate
-```
+Run `doctor.py --all` after every installation, reinstall, or key rotation to confirm all four operational controls:
 
-### 2. Install the background service
+| Check | Expected Result | Verified Invariant |
+|---|---|---|
+| `--intruder` | `BLOCKED: READ-DENIED` | Interactive user receives `PermissionError` on `canary.key` |
+| `--foreign-route` | `BLOCKED: refused` | Unregistered route `POST /v1/unregistered` returns HTTP `403` |
+| `--trusted-health` | `PASS: present` | `_keygate` daemon reads its canary key via `GET /v1/canary/status` |
+| `python-chain` | `PASS: root:wheel` / `PASS: root:root` | Every symlink hop of `/usr/bin/python3` is root-owned and non-writable |
 
-**On macOS (`launchd`):**
+Reinstalls must execute the installed copy (`/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/install.sh [--config ...]`) rather than a repository checkout directly. Review all nine documented accepted limits (`L1`–`L9`) in [`SECURITY.md`](SECURITY.md) before deployment.
 
-```bash
-/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh
-```
+<details>
+<summary>Summary of documented accepted limits (L1–L9)</summary>
 
-**On Linux (`systemd`):**
+- **L1 (Authorized API usage):** Local processes under your user account can call configured routes and spend API quota; pair with provider spending limits.
+- **L2 (Root compromise):** `root` access defeats OS-user isolation; never run AI agents with `sudo`.
+- **L3 (`sudo` social engineering):** Verify printed file fingerprints before entering your `sudo` password.
+- **L4 (Loopback plaintext):** Client-to-proxy traffic on `127.0.0.1` is plain HTTP without raw keys; `root` sniffing falls under L2.
+- **L5 (Bounded streaming & redaction):** Buffered routes cap at `20 MB`; opt-in SSE streams cap at `50 MB` with rolling `len(key_bytes) - 1` overlap redaction.
+- **L6 (Transformed key reflection):** Raw-byte redaction does not catch truncated or encoded upstream echoes.
+- **L7 (Single-user host):** Designed for single-user developer workstations; any local user on the machine can reach `127.0.0.1:4195`.
+- **L8 (Terminal startup files):** `env -i` isolates script execution, and installers display shell startup timestamps for manual verification.
+- **L9 (Platform scope):** Supports macOS (`launchd`) and Linux (`systemd`); Windows is unsupported.
 
-```bash
-/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/linux/install.sh
-```
-
-To install with a different route config (e.g., multi-provider or Claude Code CLI), append `--config`:
-
-```bash
-/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh --config ./examples/routes.multi-provider.json
-```
-
-*(On Linux, use `./scripts/linux/install.sh --config ./examples/routes.multi-provider.json`.)*
-
-**Why the command looks like that:**
-- `/usr/bin/env -i` wipes all shell environment variables so nothing in your terminal (such as a modified `PATH` or `HTTP_PROXY`) can interfere before `sudo`.
-- `/bin/bash --noprofile --norc` runs Bash without loading `~/.zshrc`, `~/.bashrc`, or startup scripts.
-- `--config <file>` chooses which route address book to install into `/etc/llm-keygate/routes.json` (without `--config`, fresh installs default to `examples/routes.anthropic.json`). You do **not** need to onboard keys for every route immediately — any route without a key simply reports `"absent"` in `/health` and returns `503` until you run `set-key.sh <key-id>`.
-
-The installer verifies `/usr/bin/python3` is root-owned across its symlink chain, prints SHA-256 fingerprints before requesting `sudo`, creates `_keygate`, installs `/usr/local/libexec/llm-keygate` and `/etc/llm-keygate/keys` (`0750 root:_keygate`) with a non-secret `canary.key` (`0640`), starts the daemon on `127.0.0.1:4195`, and drops cached `sudo` credentials (`sudo -k`).
-
-### 3. Onboard an API key (macOS & Linux — identical command)
-
-```bash
-/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh anthropic
-```
-
-The script prompts silently (`read -rs`), writes `/etc/llm-keygate/keys/anthropic.key` atomically (`0640 root:_keygate`), restarts the service, and verifies `/health`.
-
-### 4. Verify isolation with `doctor.py` (macOS & Linux — identical command)
-
-```bash
-/usr/bin/python3 -I /usr/local/libexec/llm-keygate/doctor.py --all
-```
-
-Expected output confirms:
-- Direct read of `/etc/llm-keygate/keys/canary.key` is blocked (`PermissionError`).
-- Unregistered route `POST /v1/unregistered` is refused (`HTTP 403`).
-- Canary health endpoint `GET /v1/canary/status` returns `200 {"status":"present"}`.
-- `/usr/bin/python3` symlink chain is `root:wheel` (macOS) / `root:root` (Linux) owned.
-
-*(Logs: `/var/log/llm-keygate.log` on macOS; `journalctl -u llm-keygate -n 50` on Linux.)*
+</details>
 
 ---
 
-## Configuration (`routes.json`)
+## FAQ
 
-Routes are defined in `/etc/llm-keygate/routes.json` (`0644 root`):
+<details>
+<summary>How do I reinstall or switch route configurations?</summary>
 
-```json
-{
-  "port": 4195,
-  "routes": {
-    "anthropic": {
-      "path": "/v1/anthropic",
-      "upstream_host": "api.anthropic.com",
-      "upstream_path": "/v1/messages",
-      "auth_header": "x-api-key",
-      "auth_prefix": ""
-    },
-    "openai": {
-      "path": "/v1/openai",
-      "upstream_host": "api.openai.com",
-      "upstream_path": "/v1/chat/completions",
-      "auth_header": "authorization",
-      "auth_prefix": "Bearer "
-    }
-  }
-}
-```
-
-Validation rules enforced fail-closed by `src/config.py`:
-- `port`: integer `1024..65535` (default `4195`).
-- `routes`: non-empty object. Route IDs match `^[a-z0-9][a-z0-9/_-]{0,63}$` and forbid `__`, `//`, `..`, leading/trailing `/`, and reserved ID `canary`.
-- `path`: starts with `/v1/`, unique, cannot be `/health` or `/v1/canary/status`.
-- `upstream_host`: strict DNS hostname (no IP literals, no `localhost`, no port/userinfo/path; HTTPS 443 only).
-- `upstream_path`: starts with `/`, no `..`, `?`, `#`, or control characters.
-- `auth_header`: lowercase allowlist only (`x-api-key`, `authorization`, `x-goog-api-key`, `api-key`, `x-auth-token`).
-- `auth_prefix`: printable ASCII string, max 32 characters.
-- `key_id` *(optional, default: route ID)*: share one locked key file across multiple endpoints of the same provider (same strict ID validation as route IDs).
-- `stream` *(optional, boolean, default: `false`)*: enable HTTP/1.1 chunked SSE streaming passthrough with rolling overlap-buffer key redaction and a 50 MB stream cap.
-- `allowed_query_params` *(optional, object, default: `{}`)*: exact allowlist of query-parameter names and allowed values (e.g., `{"beta": ["true"]}`); any unlisted, duplicate, or malformed query parameter is rejected with `403`.
-- Unknown top-level or per-route keys are rejected.
-
-To update routes after install, re-run `/usr/local/libexec/llm-keygate/install.sh --config /path/to/your-routes.json`.
-
----
-
-## Client Usage Examples
-
-### `curl`
+Reinstalls must execute the installed copy so `REPO-SOURCE-PATH` and existing safeguards apply:
 
 ```bash
-curl --noproxy '*' -sS http://127.0.0.1:4195/health
+/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/install.sh --config ./examples/routes.claude-code.json
 ```
 
-```bash
-curl --noproxy '*' -sS -X POST http://127.0.0.1:4195/v1/anthropic \
-  -H 'Content-Type: application/json' \
-  -H 'anthropic-version: 2023-06-01' \
-  -d '{"model":"claude-haiku-4-5-20251001","max_tokens":64,"messages":[{"role":"user","content":"Hello"}]}'
-```
+</details>
 
-### Python (`urllib`, zero dependencies)
+<details>
+<summary>How do I uninstall llm-keygate cleanly?</summary>
 
-See [examples/client_example.py](examples/client_example.py). Always pass `urllib.request.ProxyHandler({})` so ambient `HTTP_PROXY`/`HTTPS_PROXY` variables cannot intercept localhost calls.
-
-### Anthropic / OpenAI SDKs
-
-Because `llm-keygate` maps exact fixed paths (`/v1/anthropic` -> `/v1/messages`, `/v1/openai` -> `/v1/chat/completions`), you can either:
-- Configure a route whose `path` matches the SDK's endpoint path (for example `"path": "/v1/messages"` with `base_url="http://127.0.0.1:4195"` and a placeholder `api_key="managed-by-keygate"` — `llm-keygate` strips the placeholder and injects the real key), or
-- Call `http://127.0.0.1:4195/v1/<route>` directly via HTTP/urllib.
-
-### Claude Code CLI (Anthropic API Key Mode, Non-OAuth)
-
-If you use Claude Code with an Anthropic API key (rather than OAuth) and want to keep your real `ANTHROPIC_API_KEY` out of your shell environment, use [examples/routes.claude-code.json](examples/routes.claude-code.json) (SSE streaming, `?beta=true` allowlist, and shared `key_id: "anthropic"` across `/v1/messages` and `/v1/messages/count_tokens`):
-
-1. **Install with the Claude Code route config:**
-   - macOS: `/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/install.sh --config ./examples/routes.claude-code.json`
-   - Linux: `/usr/bin/env -i /bin/bash --noprofile --norc ./scripts/linux/install.sh --config ./examples/routes.claude-code.json`
-
-2. **Store your real Anthropic API key once** (shared by both `/v1/messages` and `/v1/messages/count_tokens`):
-
-```bash
-/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/set-key.sh anthropic
-```
-
-3. **Launch Claude Code with a placeholder key and local Base URL:**
-
-```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:4195 ANTHROPIC_API_KEY=managed-by-keygate NO_PROXY=127.0.0.1,localhost claude
-```
-
----
-
-## Uninstall (macOS & Linux — identical command)
+Run the interactive uninstaller in a clean environment to remove the daemon/service, binaries, `/etc/llm-keygate`, and `_keygate`:
 
 ```bash
 /usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/uninstall.sh
 ```
 
-`uninstall.sh` stops the service and removes the service definition and binaries. It prompts explicitly before deleting `/etc/llm-keygate` (your routes and keys) or the `_keygate` system user.
+</details>
+
+<details>
+<summary>How do I run the automated test suite?</summary>
+
+Runtime modules require zero third-party packages; tests use `pytest==8.3.5` in a virtual environment:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install pytest==8.3.5 && .venv/bin/pytest -q tests/
+```
+
+</details>
+
+<details>
+<summary>Why is macOS Keychain alone insufficient for ad-hoc CLI tools?</summary>
+
+Keychain ACLs bind secrets to code-signed application identities. Unsigned scripts and Python interpreters either trigger repeated prompts or receive blanket access that lets any agent running under your user extract raw secrets via `security`. See [`SECURITY.md`](SECURITY.md) for the full analysis.
+
+</details>
 
 ---
 
-## Running Tests
+## Contributing
 
-```bash
-pytest -q tests/
-```
+Contributions covering security, reliability, documentation, and macOS/Linux parity are welcome under [`CONTRIBUTING.md`](CONTRIBUTING.md):
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for local development checks and security PR guidelines.
+1. Fork the repository and create a feature branch (`git checkout -b feat/your-change`).
+2. Run the automated verification suite (`python3 -m venv .venv && .venv/bin/pip install pytest==8.3.5 && .venv/bin/pytest -q tests/`), syntax checks, `shellcheck`, and config validation.
+3. Open a pull request describing the change, affected threat-model invariants, and observed test results.
 
 ## License
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE).
