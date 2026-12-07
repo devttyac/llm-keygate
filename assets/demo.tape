@@ -27,6 +27,6 @@ Enter
 Sleep 2500ms
 
 # 3. Query keyless canary status endpoint without exposing route names or secrets
-Type "curl -sS http://127.0.0.1:4195/v1/canary/status"
+Type "curl -sS http://127.0.0.1:4195/v1/canary/status && echo"
 Enter
 Sleep 2500ms
