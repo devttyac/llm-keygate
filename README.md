@@ -23,21 +23,21 @@
 
 ## Above-the-Fold Demo
 
-Reproducible terminal recording script: [assets/demo.tape](assets/demo.tape) — proves three isolation boundaries in sequence: kernel DAC blocks direct key reads (`cat /etc/llm-keygate/keys/canary.key` -> `Permission denied`), `doctor.py --all` verifies all four security checks (`RESULT: PASS`), and `GET /health` reports route key presence with zero secret echo.
+![llm-keygate terminal demo showing kernel EACCES on canary.key, doctor.py --all PASS, and keyless canary health check](assets/demo.gif)
 
 <details>
-<summary>Render the animated terminal recording locally with Charmbracelet VHS</summary>
+<summary>Reproduce this terminal recording locally with Charmbracelet VHS (assets/demo.tape)</summary>
 
-After installing `llm-keygate` and [vhs](https://github.com/charmbracelet/vhs), generate `assets/demo.gif`:
+After installing `llm-keygate` and [vhs](https://github.com/charmbracelet/vhs), regenerate [`assets/demo.gif`](assets/demo.gif) from [`assets/demo.tape`](assets/demo.tape):
 
 ```bash
 vhs assets/demo.tape
 ```
 
-Commands executed by `assets/demo.tape`:
-1. `cat /etc/llm-keygate/keys/canary.key` — expected: `Permission denied` (`EACCES`, mode `0640 root:_keygate`)
-2. `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/doctor.py --all` — expected: `--intruder BLOCKED: READ-DENIED`, `--foreign-route BLOCKED: refused`, `--trusted-health PASS: present`, `python-chain PASS: root:wheel` (macOS) / `root:root` (Linux), `RESULT: PASS`
-3. `curl -sS http://127.0.0.1:4195/health` — expected: HTTP `200` JSON showing `status` (`ok`) and per-route `present`/`absent` status without echoing key material
+Commands executed:
+1. `cat /etc/llm-keygate/keys/canary.key` — `Permission denied` (`EACCES`, mode `0640 root:_keygate`)
+2. `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/doctor.py --all` — `--intruder BLOCKED: READ-DENIED`, `--foreign-route BLOCKED: refused`, `--trusted-health PASS: present`, `python-chain PASS: root:wheel`, `RESULT: PASS`
+3. `curl -sS http://127.0.0.1:4195/v1/canary/status` — HTTP `200` `{"status":"present"}` without exposing route names or key material
 
 </details>
 
