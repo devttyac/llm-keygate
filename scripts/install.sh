@@ -272,8 +272,10 @@ if ! /usr/bin/id -u "$USER_NAME" >/dev/null 2>&1; then
   echo "== Creating dedicated system account $USER_NAME (UID/GID in 400..499)"
   FREE_ID=""
   for candidate in $(/usr/bin/seq 499 -1 400); do
-    if ! /usr/bin/dscl . -search /Users UniqueID "$candidate" | /usr/bin/grep -q "$candidate" \
-       && ! /usr/bin/dscl . -search /Groups PrimaryGroupID "$candidate" | /usr/bin/grep -q "$candidate"; then
+    u_match=$(/usr/bin/dscl . -search /Users UniqueID "$candidate")
+    g_match=$(/usr/bin/dscl . -search /Groups PrimaryGroupID "$candidate")
+    if ! /usr/bin/grep -q "$candidate" <<< "$u_match" \
+       && ! /usr/bin/grep -q "$candidate" <<< "$g_match"; then
       FREE_ID="$candidate"
       break
     fi
