@@ -15,6 +15,10 @@ Isolate LLM API keys under a dedicated OS system account so local AI agents and 
   <img alt="Three-zone trust boundary architecture showing untrusted user UID sending keyless local requests while direct reads to /etc/llm-keygate/keys fail with EACCES, OS UID _keygate enforcing request hygiene, on-demand key injection, and response redaction, and verified HTTPS port 443 egress" src="assets/architecture-light.svg" width="840">
 </picture>
 
+## Why llm-keygate?
+
+Storing provider API keys in shell profiles, `.env` files, or broad macOS Keychain ACLs leaves raw credentials readable by any prompt-injected coding agent, rogue dependency, or script running under your user account. Instead of trusting every local tool to guard secrets, `llm-keygate` locks keys behind a separate `_keygate` OS account and proxies keyless requests on `127.0.0.1:4195`, keeping raw API secrets unreadable from user space even if a local tool is compromised.
+
 ## Security & Operational Guarantees
 
 <table>
