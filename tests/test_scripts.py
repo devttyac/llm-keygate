@@ -181,11 +181,18 @@ def test_windows_powershell_scripts_security_contracts():
         assert "#Requires -RunAsAdministrator" in text
         assert "Set-StrictMode -Version Latest" in text
         assert "$ErrorActionPreference = 'Stop'" in text
+        assert "GetFolderPath" in text
+        assert "SpecialFolder]::System" in text
+        assert "$ScExe" in text
         assert "Invoke-Expression" not in text
         assert "Write-Host" not in text
+        assert "$psi.FileName = 'sc.exe'" not in text
+        assert "& sc.exe" not in text
+        assert "& icacls.exe" not in text
 
     install_text = (WINDOWS_SCRIPTS_DIR / "install.ps1").read_text(encoding="utf-8")
     for token in (
+        "$IcaclsExe",
         "/inheritance:r",
         "/setowner",
         "*S-1-5-32-544",
@@ -220,7 +227,10 @@ def test_windows_powershell_scripts_security_contracts():
 
     set_key_text = (WINDOWS_SCRIPTS_DIR / "set-key.ps1").read_text(encoding="utf-8")
     for token in (
-        "sc.exe qc",
+        "$IcaclsExe",
+        "$ScExe qc",
+        "[System.IO.File]::Replace(",
+        "[System.IO.File]::Move(",
         "Assert-SafePythonInterpreter",
         "Assert-NoReparsePoint",
         "Get-PathChain",
@@ -241,5 +251,6 @@ def test_windows_powershell_scripts_security_contracts():
     assert "Get-Command -Name 'python.exe'" not in set_key_text
 
     uninstall_text = (WINDOWS_SCRIPTS_DIR / "uninstall.ps1").read_text(encoding="utf-8")
-    assert "sc.exe delete" in uninstall_text
+    assert "$ScExe delete" in uninstall_text
+    assert "Assert-NoReparsePoint" in uninstall_text
     assert "RemoveData" in uninstall_text
