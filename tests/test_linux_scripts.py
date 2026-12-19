@@ -10,10 +10,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LINUX_SCRIPTS_DIR = REPO_ROOT / "scripts" / "linux"
+PYTHON_BIN = sys.executable if sys.platform == "win32" else "/usr/bin/python3"
 
 CLEAN_ENV = {}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash syntax test runs on macOS/Linux")
 def test_linux_scripts_bash_syntax():
     scripts = [
         str(LINUX_SCRIPTS_DIR / "install.sh"),
@@ -31,7 +33,7 @@ def test_linux_inline_python_snippets_compile(script_name):
     assert blocks, f"expected inline python3 -I -c snippet in scripts/linux/{script_name}"
     for idx, code in enumerate(blocks):
         res = subprocess.run(
-            ["/usr/bin/python3", "-I", "-c", "import sys; compile(sys.stdin.read(), '<inline>', 'exec')"],
+            [PYTHON_BIN, "-I", "-c", "import sys; compile(sys.stdin.read(), '<inline>', 'exec')"],
             input=code,
             capture_output=True,
             text=True,
@@ -39,6 +41,7 @@ def test_linux_inline_python_snippets_compile(script_name):
         assert res.returncode == 0, f"scripts/linux/{script_name} inline block {idx} failed compile: {res.stderr}"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash env test runs on macOS/Linux")
 @pytest.mark.parametrize("script_name", ["install.sh", "set-key.sh", "uninstall.sh"])
 def test_linux_scripts_reject_dirty_env(script_name):
     dirty_env = {"EVIL_INJECTED_VAR": "1"}
@@ -53,6 +56,7 @@ def test_linux_scripts_reject_dirty_env(script_name):
     assert "environment variable" in res.stderr.lower()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash tty test runs on macOS/Linux")
 @pytest.mark.parametrize("script_name", ["install.sh", "uninstall.sh"])
 def test_linux_scripts_reject_non_tty(script_name):
     res = subprocess.run(
@@ -66,6 +70,7 @@ def test_linux_scripts_reject_non_tty(script_name):
     assert "terminal" in res.stderr.lower() or "installed copy exists" in res.stderr.lower()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash arg test runs on macOS/Linux")
 def test_linux_install_rejects_unknown_argument():
     res = subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", str(LINUX_SCRIPTS_DIR / "install.sh"), "--bogus"],
@@ -78,6 +83,7 @@ def test_linux_install_rejects_unknown_argument():
     assert "unknown argument" in res.stderr.lower()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash arg test runs on macOS/Linux")
 def test_linux_set_key_rejects_missing_arg():
     res = subprocess.run(
         ["/bin/bash", "--noprofile", "--norc", str(LINUX_SCRIPTS_DIR / "set-key.sh")],

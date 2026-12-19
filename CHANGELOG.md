@@ -2,6 +2,19 @@
 
 All notable changes to `llm-keygate` are documented in this file.
 
+## [1.3.0] - 2026-12-20
+
+### Added
+- **Native Windows Service shim (`src/win_service.py`):** Pure-stdlib `ctypes` Service Control Manager wrapper for `llm-keygate` running under `NT SERVICE\llm-keygate` with zero third-party dependencies, monotonic `SERVICE_STOP_PENDING` checkpoints, console-less `sys.stdout is None` safety, and `--check-types` self-check seam.
+- **Windows PowerShell lifecycle scripts (`scripts/windows/install.ps1`, `scripts/windows/set-key.ps1`, `scripts/windows/uninstall.ps1`):** `#Requires -RunAsAdministrator` scripts with locale-independent SID `icacls /inheritance:r` ACLs (`*S-1-5-18`, `*S-1-5-32-544`, read-only `NT SERVICE\llm-keygate`), `Write-Utf8NoBomFile`, `Assert-DestinationSafe` (`/setowner *S-1-5-32-544`), full-chain `Assert-SafePythonInterpreter`, `sc.exe qc` interpreter resolution, `Read-Host -AsSecureString` + `Marshal::ZeroFreeBSTR` + `$secureInput.Dispose()`, proxy-free `/health` verification across all backing routes, and `doctor.py --all` post-install check.
+- **Windows chain verification (`src/doctor.py --python-chain`):** Standalone `--python-chain` CLI flag and hardened 5-step `check_python_windows_chain()` verifying `sc.exe qc llm-keygate`, `%LOCALAPPDATA%`/`WindowsApps` refusal, reparse-point chain across all components, `GetNamedSecurityInfoW` owner SID checks on non-root components, and `GetAce` DACL write-denial checks (including `FILE_DELETE_CHILD` and `S-1-5-4` `INTERACTIVE`, freeing buffers via `LocalFree`).
+- **Triple-OS CI & `actions/checkout` `v7.0.1` (`.github/workflows/ci.yml`):** Added `verify-windows` (`windows-latest`) with `PSScriptAnalyzer`, `py_compile`, `win_service.py --check-types`, `pytest`, and secret/path leak checks; bumped `actions/checkout` pin to `v7.0.1` (`3d3c42e5aac5ba805825da76410c181273ba90b1`) and extended secret/home-path leak patterns across all jobs.
+- **Windows threat model (`SECURITY.md`):** Integrated Windows NTFS ACL / `NT SERVICE\llm-keygate` isolation across all sections, added `W1`–`W2` accepted limits, and included Windows Credential Manager alongside macOS Keychain.
+
+### Changed
+- **Hardened `read_key()`, `build_server()`, and Winsock saturation handling (`src/server.py`):** Added `os.lstat` symlink/regular-file/`FILE_ATTRIBUTE_REPARSE_POINT` refusal plus POSIX `os.O_NOFOLLOW` open/fstat verification; guarded `log()` against `sys.stdout is None`; extracted shared `build_server()` returning `(server, cfg)`; added bounded `SHUT_WR` drain on fast `503` saturation responses for Windows Winsock compatibility.
+- **Windows default paths (`src/config.py`):** Resolve `DEFAULT_CONFIG_PATH` and `DEFAULT_KEY_DIR` to `%ProgramData%\llm-keygate\routes.json` and `%ProgramData%\llm-keygate\keys` on `win32`.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added

@@ -7,7 +7,7 @@ Isolate LLM API keys under a dedicated OS system account so local AI agents and 
 [Quick Start](#quick-start) · [Architecture](#architecture) · [Threat Model](#threat-model) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 > [!IMPORTANT]
-> **Trust Boundary:** `llm-keygate` runs under the unprivileged `_keygate` OS account and binds exclusively to `127.0.0.1:4195`. Provider keys reside in `/etc/llm-keygate/keys/<key_id>.key` (`0640 root:_keygate`), returning `EACCES` to interactive user sessions and local coding agents.
+> **Trust Boundary:** `llm-keygate` runs under the unprivileged `_keygate` OS account (macOS/Linux) or `NT SERVICE\llm-keygate` virtual service account (Windows) and binds exclusively to `127.0.0.1:4195`. Provider keys reside in `/etc/llm-keygate/keys/<key_id>.key` (`0640 root:_keygate`, returning `EACCES`) on macOS/Linux or `%ProgramData%\llm-keygate\keys\<key_id>.key` (locked via `icacls /inheritance:r`, returning `PermissionError`) on Windows.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -49,7 +49,22 @@ Install the service, store a provider credential, and verify isolation boundarie
 
 Send a keyless verification request using `/usr/bin/python3 -I -B examples/client_example.py`, or remove the daemon, keys, and `_keygate` user with `/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/uninstall.sh`.
 
-Expected `doctor.py --all` output (`root:wheel` on macOS; `root:root` on Linux):
+On **Windows** (elevated Administrator PowerShell):
+
+```powershell
+# 1. Install Windows Service (add -Config .\examples\routes.claude-code.json for Claude Code)
+.\scripts\windows\install.ps1
+
+# 2. Store a provider key interactively via hidden SecureString prompt
+& "C:\Program Files\llm-keygate\set-key.ps1" anthropic
+
+# 3. Verify NTFS ACL isolation and trusted Python chain
+python.exe -I -B "C:\Program Files\llm-keygate\doctor.py" --all
+```
+
+Remove the Windows Service and `C:\Program Files\llm-keygate\` with `& "C:\Program Files\llm-keygate\uninstall.ps1"` (add `-RemoveData` to delete `%ProgramData%\llm-keygate\` without prompting).
+
+Expected `doctor.py --all` output (`root:wheel` on macOS; `root:root` on Linux; `PASS: trusted Windows Python chain` on Windows):
 
 ```text
 == llm-keygate doctor (--all)
@@ -85,7 +100,7 @@ sequenceDiagram
 
 *Keyless local requests pass route validation and on-demand credential injection inside `_keygate`, and upstream replies are scrubbed before reaching the caller.*
 
-1. **Isolated daemon launch:** `launchd` (`com.devttyac.llm-keygate`) on macOS and `systemd` (`llm-keygate.service`) on Linux start `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py` as `_keygate`.
+1. **Isolated daemon launch:** `launchd` (`com.devttyac.llm-keygate`) on macOS and `systemd` (`llm-keygate.service`) on Linux start `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py` as `_keygate`. On Windows, the `llm-keygate` Windows Service executes `python.exe -I -B "C:\Program Files\llm-keygate\win_service.py"` as `NT SERVICE\llm-keygate` via the pure-stdlib `ctypes` SCM shim (`src/win_service.py`), running `server.py` via `build_server()`.
 2. **Allowlisted request validation:** `server.py` verifies a single `Host` header (`127.0.0.1:<port>` or `localhost:<port>`), rejects `Origin` (`403`), matches `POST` paths and `allowed_query_params` against `/etc/llm-keygate/routes.json` (`0644`), and strips client auth and hop-by-hop headers.
 3. **On-demand key injection:** For matched routes, `server.py` loads `/etc/llm-keygate/keys/<key_id>.key` (`0640 root:_keygate`), sets the configured `auth_header` and `auth_prefix`, and connects directly over TLS 1.2+ to port `443` while ignoring redirects and proxy environment variables.
 4. **Bounded redaction:** Buffered routes (`20 MB` cap) and opt-in SSE routes (`50 MB` cap) scrub exact UTF-8 key bytes to `[REDACTED]` before writing headers or body chunks back to the caller.
@@ -93,7 +108,7 @@ sequenceDiagram
 <details id="threat-model">
 <summary>Route schema, CLI flags, environment variables, limits, and service hardening</summary>
 
-### Route Schema (`/etc/llm-keygate/routes.json`)
+### Route Schema (`/etc/llm-keygate/routes.json`; `%ProgramData%\llm-keygate\routes.json` on Windows)
 
 | Field | Required | Default | Purpose |
 |---|---|---|---|
@@ -115,10 +130,10 @@ Built-in presets in `examples/`: `routes.anthropic.json` (`/v1/anthropic`), `rou
 |---|---|---|---|
 | `install.sh` | `--config <path>`, `--preflight-only` | `examples/routes.anthropic.json` | Installs custom `routes.json` (macOS or Linux) or runs clean-env preflight checks. |
 | `set-key.sh` | `<key-id-or-route-id>` | Required | Prompts without echo and writes `<key_id>.key` (`0640 root:_keygate`). |
-| `doctor.py` | `--all` \| `--intruder` \| `--foreign-route` \| `--trusted-health` | Required | Runs `EACCES`, `403`, canary `/v1/canary/status`, and root Python chain checks. |
+| `doctor.py` | `--all` \| `--intruder` \| `--foreign-route` \| `--trusted-health` \| `--python-chain` | Required | Runs `EACCES`/`PermissionError`, `403`, canary `/v1/canary/status`, and trusted Python chain checks. |
 | `doctor.py` | `--port <n>`, `--config <path>`, `--canary-path <path>` | `/etc/llm-keygate/routes.json` | Overrides target port, config file, or canary file path. |
 | `src/config.py` | `--validate` \| `--port` \| `--list-routes` \| `--list-keys` \| `--key-file` \| `--routes-for-key` | — | Validates `routes.json` and resolves deterministic key mappings. |
-| `server.py` | `LLM_KEYGATE_CONFIG`, `LLM_KEYGATE_KEY_DIR` | `/etc/llm-keygate/...` | Overrides route configuration path or key directory. |
+| `server.py` | `LLM_KEYGATE_CONFIG`, `LLM_KEYGATE_KEY_DIR` | `/etc/llm-keygate/...` (`%ProgramData%\llm-keygate\...` on Windows) | Overrides route configuration path or key directory. |
 | `doctor.py` / Client | `LLM_KEYGATE_PORT` | `4195` | Overrides target proxy port when `--port` is omitted. |
 | Request Header | `X-Keygate-Timeout` | `60` | Sets upstream socket timeout in seconds (`1`–`300`). |
 
@@ -128,16 +143,18 @@ Built-in presets in `examples/`: `routes.anthropic.json` (`/v1/anthropic`), `rou
 - **Cross-chunk SSE redaction:** Streaming routes hold a rolling `len(key_bytes) - 1` overlap buffer so keys split across chunks are replaced with `[REDACTED]`. Stream caps or timeouts abort immediately without flushing held tail bytes.
 - **macOS (`launchd`) hardening:** `com.devttyac.llm-keygate` runs `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py` as `_keygate:_keygate` with `RunAtLoad` and `KeepAlive`, after clean-env (`env -i bash --noprofile --norc`), symlink refusal, `root:wheel` Python chain verification, and `sudo -k` cleanup.
 - **Linux (`systemd`) hardening:** `llm-keygate.service` enforces `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, `ReadOnlyPaths=/etc/llm-keygate /usr/local/libexec/llm-keygate`, and `journald` logging.
-- **Accepted limits (`L1`–`L9`):** Prevents raw credential theft, not authorized local route consumption (`L1`), `root` compromise (`L2`), or malicious `sudo` approval (`L3`). See [SECURITY.md](SECURITY.md) for the full list.
+- **Windows Service hardening (`NT SERVICE\llm-keygate`):** `src/win_service.py` wraps `advapi32.dll` via pure-stdlib `ctypes` (no `pywin32` or NSSM) with monotonic `SERVICE_STOP_PENDING` checkpoints, console-less `sys.stdout is None` safety, and `--check-types`. PowerShell scripts enforce `#Requires -RunAsAdministrator`, lock directories and files with locale-independent SID `icacls /inheritance:r` (`*S-1-5-18`, `*S-1-5-32-544`, read-only `NT SERVICE\llm-keygate`), reject `%LOCALAPPDATA%` / `WindowsApps` interpreters and verify full reparse-point, owner SID, and DACL write-denial chains (`Assert-SafePythonInterpreter`, mirrored by `doctor.py --python-chain`), and validate/reset destination ownership (`Assert-DestinationSafe`). `read_key()` refuses symlinks, non-regular files, and NTFS reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`), using `O_NOFOLLOW` on POSIX while relying on locked `%ProgramData%\llm-keygate\keys\` NTFS ACLs on Windows. Native Windows behavior is verified on GitHub Actions `windows-latest` CI; live physical Windows workstation smoke-testing remains pending (`W2`).
+- **Accepted limits (`L1`–`L9`, `W1`–`W2`):** Prevents raw credential theft, not authorized local route consumption (`L1`), `root`/Administrator compromise (`L2`), or malicious `sudo`/UAC elevation approval (`L3`). On Windows, DPAPI encryption is deferred (`W1`) and live physical workstation smoke-testing remains pending (`W2`). See [SECURITY.md](SECURITY.md) for the full list.
 
 </details>
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and run the full CI verification suite (`verify`, `verify-linux`, and `verify-linux-e2e` in [.github/workflows/ci.yml](.github/workflows/ci.yml)) before opening a pull request:
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and run the full CI verification suite (`verify`, `verify-linux`, `verify-linux-e2e`, and `verify-windows` in [.github/workflows/ci.yml](.github/workflows/ci.yml)) before opening a pull request:
 
 ```bash
-/usr/bin/python3 -I -m py_compile src/config.py src/server.py src/doctor.py examples/client_example.py
+/usr/bin/python3 -I -m py_compile src/config.py src/server.py src/doctor.py src/win_service.py examples/client_example.py
+/usr/bin/python3 -I -B src/win_service.py --check-types
 /usr/bin/python3 -I src/config.py --validate examples/routes.anthropic.json
 /usr/bin/python3 -I src/config.py --validate examples/routes.multi-provider.json
 /usr/bin/python3 -I src/config.py --validate examples/routes.claude-code.json
@@ -152,6 +169,4 @@ Released under the [MIT License](LICENSE).
 
 ## Security
 
-Read [SECURITY.md](SECURITY.md) for the complete threat model, accepted limits (`L1`–`L9`), and private vulnerability reporting instructions.
-
-<!-- readme-craft:style=blueprint-spec palette=fintech-navy layout=left-aligned-trust-boundary diagram=3-zone-architecture -->
+Read [SECURITY.md](SECURITY.md) for the complete threat model, accepted limits (`L1`–`L9`, `W1`–`W2`), and private vulnerability reporting instructions.

@@ -1,5 +1,6 @@
 """Tests for src/config.py strict schema validation and CLI helpers."""
 
+import importlib
 import json
 import os
 import subprocess
@@ -204,7 +205,7 @@ def test_resolve_port_precedence(tmp_path, monkeypatch):
 
 def test_cli_modes():
     cfg_path = str(REPO_ROOT / "examples" / "routes.multi-provider.json")
-    py = "/usr/bin/python3"
+    py = sys.executable if sys.platform == "win32" else "/usr/bin/python3"
     script = str(SRC_DIR / "config.py")
 
     r1 = subprocess.run([py, "-I", script, "--validate", cfg_path], capture_output=True, text=True)
@@ -312,3 +313,15 @@ def test_v11_shared_key_id_and_ambiguity_rejection():
     }
     with pytest.raises(cfg_mod.ConfigError):
         cfg_mod.validate_config(ambig)
+
+
+def test_windows_default_paths_use_program_data(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("ProgramData", r"D:\ProgData")
+    reloaded = importlib.reload(cfg_mod)
+    try:
+        assert reloaded.DEFAULT_CONFIG_PATH == os.path.join(r"D:\ProgData", "llm-keygate", "routes.json")
+        assert reloaded.DEFAULT_KEY_DIR == os.path.join(r"D:\ProgData", "llm-keygate", "keys")
+    finally:
+        monkeypatch.undo()
+        importlib.reload(cfg_mod)
