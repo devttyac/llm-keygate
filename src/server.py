@@ -1,13 +1,14 @@
 #!/usr/bin/python3
 """Hardened localhost-only OS-user API key isolation proxy (llm-keygate).
 
-Runs as dedicated unprivileged macOS system account `_keygate` via LaunchDaemon
-(`/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py`).
-Routes are loaded from root-owned `/etc/llm-keygate/routes.json` (`0644 root:wheel`).
-Keys live in `/etc/llm-keygate/keys/<key_id>.key` (`0640 root:_keygate`),
-unreadable and undeletable by the interactive user or any AI coding agent.
+Runs as a dedicated unprivileged OS identity (`_keygate` on macOS/Linux via
+launchd/systemd, or `NT SERVICE\\llm-keygate` on Windows via src/win_service.py).
+Routes are loaded from root/Administrator-owned `routes.json`.
+Keys live in `keys/<key_id>.key` (`0640 root:_keygate` on POSIX, or locked
+NTFS ACLs on Windows), unreadable and undeletable by the interactive user or
+any AI coding agent.
 
-Zero third-party dependencies (Apple system Python 3.9+ stdlib only).
+Zero third-party dependencies (Python 3.9+ stdlib only).
 """
 
 import http.client
@@ -17,6 +18,7 @@ import os
 import signal
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -44,6 +46,7 @@ MIN_TIMEOUT = 1
 MAX_TIMEOUT = 300
 CLIENT_READ_TIMEOUT = 30
 MAX_CONCURRENT_REQUESTS = 16
+SATURATION_WRITE_TIMEOUT = 2
 
 FORWARDED_REQ_HEADERS = (
     "content-type",
@@ -73,20 +76,58 @@ def _safe_log_str(val: str, limit: int = 80) -> str:
 
 
 def log(msg: str) -> None:
+    if sys.stdout is None:
+        return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    sys.stdout.write(f"{ts} [llm-keygate] {msg}\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(f"{ts} [llm-keygate] {msg}\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def read_key(filename: str, key_dir: str = None):
-    """Load key on demand from key_dir. Returns stripped str or None."""
+    """Load key on demand from key_dir, refusing symlinks, reparse points, and special files."""
     base = KEY_DIR if key_dir is None else key_dir
     full_path = os.path.join(base, filename)
     try:
-        with open(full_path, "r", encoding="utf-8") as f:
-            raw = f.read().strip()
-    except (OSError, UnicodeDecodeError):
+        st = os.lstat(full_path)
+    except OSError:
         return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+        return None
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if o_nofollow:
+        try:
+            fd = os.open(full_path, os.O_RDONLY | o_nofollow)
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                fd = -1
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = -1
+                raw = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return None
+    else:
+        try:
+            with open(full_path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+
     if len(raw) < MIN_KEY_LEN or any(c in raw for c in ("\r", "\n", "\x00")):
         return None
     return raw
@@ -460,7 +501,15 @@ class KeygateServer(http.server.ThreadingHTTPServer):
                 b"Connection: close\r\n\r\n" + body
             )
             try:
+                request.settimeout(SATURATION_WRITE_TIMEOUT)
                 request.sendall(resp)
+                request.shutdown(socket.SHUT_WR)
+                request.settimeout(0.1)
+                if request.recv(4096):
+                    request.setblocking(False)
+                    for _ in range(3):
+                        if not request.recv(4096):
+                            break
             except OSError:
                 pass
             finally:
@@ -480,16 +529,24 @@ class KeygateServer(http.server.ThreadingHTTPServer):
             self._concurrency_sem.release()
 
 
+def build_server(config_path: str = CONFIG_PATH, key_dir: str = KEY_DIR):
+    """Load and validate config and construct a bound KeygateServer, returning (server, cfg)."""
+    cfg = cfg_mod.load_config(config_path)
+    port = cfg["port"]
+    routes = cfg["routes"]
+    server = KeygateServer((BIND_HOST, port), KeygateHandler, routes=routes, key_dir=key_dir)
+    return server, cfg
+
+
 def main() -> int:
     try:
-        cfg = cfg_mod.load_config(CONFIG_PATH)
+        server, cfg = build_server(CONFIG_PATH, KEY_DIR)
     except cfg_mod.ConfigError as exc:
         log(f"FATAL config error: {exc}")
         return 1
 
     port = cfg["port"]
     routes = cfg["routes"]
-    server = KeygateServer((BIND_HOST, port), KeygateHandler, routes=routes, key_dir=KEY_DIR)
 
     def _handle_sig(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()

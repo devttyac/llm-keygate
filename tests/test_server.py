@@ -4,9 +4,11 @@ import http.client
 import json
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -574,3 +576,35 @@ def test_v11_sse_streaming_cross_chunk_redaction_and_non_sse_fallback(tmp_path, 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_read_key_hardening(tmp_path, monkeypatch):
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    secret = "valid-secret-key-0123456789abcdef"
+    good = key_dir / "good.key"
+    good.write_text(secret + "\n", encoding="utf-8")
+    assert srv_mod.read_key("good.key", str(key_dir)) == secret
+
+    # Reject short key and newline/NUL characters
+    (key_dir / "short.key").write_text("too-short", encoding="utf-8")
+    assert srv_mod.read_key("short.key", str(key_dir)) is None
+    (key_dir / "badchar.key").write_text("0123456789\nabcdefghij", encoding="utf-8")
+    assert srv_mod.read_key("badchar.key", str(key_dir)) is None
+
+    # Reject directory / non-regular file
+    dir_entry = key_dir / "subdir.key"
+    dir_entry.mkdir()
+    assert srv_mod.read_key("subdir.key", str(key_dir)) is None
+
+    # Reject symlinks on POSIX
+    if sys.platform != "win32":
+        link = key_dir / "link.key"
+        link.symlink_to(good)
+        assert srv_mod.read_key("link.key", str(key_dir)) is None
+
+    # Reject NTFS reparse points (mocked FILE_ATTRIBUTE_REPARSE_POINT)
+    fake_reparse = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_file_attributes=0x0400)
+    monkeypatch.setattr(srv_mod.os, "lstat", lambda _p: fake_reparse)
+    monkeypatch.setattr(srv_mod.sys, "platform", "win32")
+    assert srv_mod.read_key("good.key", str(key_dir)) is None

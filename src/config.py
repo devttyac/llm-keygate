@@ -12,8 +12,13 @@ import re
 import sys
 
 DEFAULT_PORT = 4195
-DEFAULT_CONFIG_PATH = "/etc/llm-keygate/routes.json"
-DEFAULT_KEY_DIR = "/etc/llm-keygate/keys"
+if sys.platform == "win32":
+    _PROGRAM_DATA = os.environ.get("ProgramData") or r"C:\ProgramData"
+    DEFAULT_CONFIG_PATH = os.path.join(_PROGRAM_DATA, "llm-keygate", "routes.json")
+    DEFAULT_KEY_DIR = os.path.join(_PROGRAM_DATA, "llm-keygate", "keys")
+else:
+    DEFAULT_CONFIG_PATH = "/etc/llm-keygate/routes.json"
+    DEFAULT_KEY_DIR = "/etc/llm-keygate/keys"
 CANARY_KEY_FILE = "canary.key"
 
 ALLOWED_TOP_KEYS = frozenset({"port", "routes"})
