@@ -102,9 +102,10 @@ def read_key(filename: str, key_dir: str = None):
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_binary = getattr(os, "O_BINARY", 0)
     if o_nofollow:
         try:
-            fd = os.open(full_path, os.O_RDONLY | o_nofollow | o_nonblock)
+            fd = os.open(full_path, os.O_RDONLY | o_nofollow | o_nonblock | o_binary)
         except OSError:
             return None
         try:

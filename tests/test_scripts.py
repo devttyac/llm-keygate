@@ -190,6 +190,7 @@ def test_windows_powershell_scripts_security_contracts():
         assert "& sc.exe" not in text
         assert "& icacls.exe" not in text
 
+    trusted_installer = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
     install_text = (WINDOWS_SCRIPTS_DIR / "install.ps1").read_text(encoding="utf-8")
     for token in (
         "$IcaclsExe",
@@ -197,7 +198,11 @@ def test_windows_powershell_scripts_security_contracts():
         "/setowner",
         "*S-1-5-32-544",
         "*S-1-5-18",
-        "S-1-5-4",
+        "S-1-5-18",
+        "S-1-5-32-544",
+        trusted_installer,
+        "$TrustedWriteSids -notcontains $sid",
+        "PropagationFlags]::InheritOnly",
         "NT SERVICE\\",
         "Assert-DestinationSafe",
         "Assert-SafePythonInterpreter",
@@ -222,6 +227,7 @@ def test_windows_powershell_scripts_security_contracts():
         "canary.key",
     ):
         assert token in install_text, f"missing {token!r} in install.ps1"
+    assert "$UntrustedWriteSids" not in install_text
     assert "windowsapps" in install_text.lower()
     assert "Set-Utf8NoBomFile" not in install_text
 
@@ -229,13 +235,18 @@ def test_windows_powershell_scripts_security_contracts():
     for token in (
         "$IcaclsExe",
         "$ScExe qc",
-        "[System.IO.File]::Replace(",
+        "[System.IO.File]::Replace($tmpPath, $finalPath, [NullString]::Value)",
         "[System.IO.File]::Move(",
         "Assert-SafePythonInterpreter",
         "Assert-NoReparsePoint",
         "Get-PathChain",
         "Assert-NoUntrustedWriteAce",
-        "S-1-5-4",
+        "Assert-NoUntrustedWriteAce -Path $KeysDir",
+        "S-1-5-18",
+        "S-1-5-32-544",
+        trusted_installer,
+        "$TrustedWriteSids -notcontains $sid",
+        "PropagationFlags]::InheritOnly",
         "--key-file",
         "--routes-for-key",
         "-AsSecureString",
@@ -248,9 +259,44 @@ def test_windows_powershell_scripts_security_contracts():
         "Get-HealthJsonNoProxy",
     ):
         assert token in set_key_text, f"missing {token!r} in set-key.ps1"
+    assert "$UntrustedWriteSids" not in set_key_text
+    assert not re.search(r"\[System\.IO\.File\]::Replace\([^)]*\$null\s*\)", set_key_text)
+    keys_owner_pos = set_key_text.index("Assert-TrustedOwnerSid -Path $KeysDir")
+    keys_ace_pos = set_key_text.index("Assert-NoUntrustedWriteAce -Path $KeysDir")
+    write_tmp_pos = set_key_text.index("[System.IO.File]::WriteAllText($tmpPath")
+    assert keys_owner_pos < keys_ace_pos < write_tmp_pos
+    replace_block = re.search(
+        r"if \(Test-Path -LiteralPath \$finalPath\) \{(.*?)\n\s*\}\n\s*else \{",
+        set_key_text,
+        flags=re.DOTALL,
+    )
+    assert replace_block, "missing finalPath Replace block in set-key.ps1"
+    rb_text = replace_block.group(1)
+    replace_pos = rb_text.index("[System.IO.File]::Replace($tmpPath, $finalPath, [NullString]::Value)")
+    assert rb_text.index("Invoke-IcaclsChecked") < replace_pos
+    assert rb_text.rindex("Invoke-IcaclsChecked") > replace_pos
     assert "Get-Command -Name 'python.exe'" not in set_key_text
 
     uninstall_text = (WINDOWS_SCRIPTS_DIR / "uninstall.ps1").read_text(encoding="utf-8")
-    assert "$ScExe delete" in uninstall_text
-    assert "Assert-NoReparsePoint" in uninstall_text
-    assert "RemoveData" in uninstall_text
+    for token in (
+        "$ScExe delete",
+        "Assert-NoReparsePoint",
+        "Assert-TrustedOwnerSid",
+        "Assert-NoDescendantReparsePoint",
+        "Get-ChildItem -LiteralPath $Path -Recurse -Force -Attributes ReparsePoint",
+        "S-1-5-18",
+        "S-1-5-32-544",
+        trusted_installer,
+        "RemoveData",
+    ):
+        assert token in uninstall_text, f"missing {token!r} in uninstall.ps1"
+    for target_var in ("$InstallDir", "$DataDir"):
+        rm_match = re.search(
+            rf"(Assert-NoReparsePoint -Path \{target_var}.*?Remove-Item -LiteralPath \{target_var} -Recurse -Force)",
+            uninstall_text,
+            flags=re.DOTALL,
+        )
+        assert rm_match, f"missing guarded Remove-Item block for {target_var} in uninstall.ps1"
+        block = rm_match.group(1)
+        assert f"Assert-TrustedOwnerSid -Path {target_var}" in block
+        assert f"Assert-NoDescendantReparsePoint -Path {target_var}" in block
