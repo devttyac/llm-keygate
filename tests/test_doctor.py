@@ -318,3 +318,28 @@ def test_windows_python_chain_mocked_sid_dacl_reparse_and_localfree(tmp_path):
     ):
         assert doctor_mod.check_python_root_chain() is False
         assert doctor_mod.check_python_chain() == 1
+
+
+def test_resolve_windows_python_bin_uses_absolute_system32_sc_exe():
+    abs_sc = r"C:\Windows\System32\sc.exe"
+    sc_out = (
+        "[SC] QueryServiceConfig SUCCESS\n"
+        '        BINARY_PATH_NAME   : "C:\\Program Files\\Python312\\python.exe" -I -B '
+        '"C:\\Program Files\\llm-keygate\\win_service.py"\n'
+    )
+    fake_res = types.SimpleNamespace(returncode=0, stdout=sc_out)
+    with mock.patch.object(doctor_mod, "_windows_system_exe", return_value=abs_sc) as mock_sys_exe, mock.patch.object(
+        doctor_mod.subprocess, "run", return_value=fake_res
+    ) as mock_run:
+        result = doctor_mod._resolve_windows_python_bin()
+        assert result == r"C:\Program Files\Python312\python.exe"
+        mock_sys_exe.assert_called_once_with("sc.exe")
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0] == [abs_sc, "qc", doctor_mod.SERVICE_NAME]
+
+    with mock.patch.object(doctor_mod, "_windows_system_exe", return_value=None) as mock_sys_exe, mock.patch.object(
+        doctor_mod.subprocess, "run"
+    ) as mock_run:
+        assert doctor_mod._resolve_windows_python_bin() is None
+        mock_sys_exe.assert_called_once_with("sc.exe")
+        mock_run.assert_not_called()
