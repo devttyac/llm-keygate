@@ -2,6 +2,21 @@
 
 All notable changes to `llm-keygate` are documented in this file.
 
+## [1.3.1] - 2026-12-20
+
+### Fixed
+- **Windows key rotation (`scripts/windows/set-key.ps1`):** Replaced the `$null` backup-file argument in `[System.IO.File]::Replace($tmpPath, $finalPath, [NullString]::Value)` so PowerShell no longer coerces `$null` to `""` and throws `ArgumentException` when rotating an existing key.
+- **Key read flags (`src/server.py`):** Added `getattr(os, "O_BINARY", 0)` to `os.open()` flags in `read_key()`.
+- **Windows subprocess decoding & WinDLL isolation (`src/doctor.py`):** Switched `_windows_system_exe()` to `ctypes.WinDLL("kernel32", use_last_error=True)` (under the `sys.platform == "win32"` guard) instead of mutating `ctypes.windll.kernel32`, and added `errors="replace"` to `subprocess.run()` in `_resolve_windows_python_bin()`.
+
+### Security
+- **Pre/post ACL lock and directory check on key rotation (`scripts/windows/set-key.ps1`):** Call `Assert-NoUntrustedWriteAce -Path $KeysDir` before staging the temp key file, and lock an existing `$finalPath` with `Invoke-IcaclsChecked` (`*S-1-5-18:F`, `*S-1-5-32-544:F`, `NT SERVICE\llm-keygate:R`) both before and after `[System.IO.File]::Replace(...)`.
+- **Trusted-SID write-ACE allowlist (`src/doctor.py`, `scripts/windows/install.ps1`, `scripts/windows/set-key.ps1`):** Replaced the 4-SID denylist with an explicit trusted-SID allowlist (`S-1-5-18`, `S-1-5-32-544`, `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`), skipping inherit-only ACEs (`INHERIT_ONLY_ACE` / `PropagationFlags::InheritOnly`), and fail closed in `src/doctor.py` on `ACCESS_ALLOWED_OBJECT_ACE_TYPE` (`0x05`).
+- **Hardened Windows uninstall (`scripts/windows/uninstall.ps1`):** Added `Assert-TrustedOwnerSid` and recursive descendant reparse-point checks (`Get-ChildItem -LiteralPath ... -Recurse -Force -Attributes ReparsePoint`) on `$InstallDir` and `$DataDir` before `Remove-Item -LiteralPath ... -Recurse -Force`.
+
+### Tests
+- Added unit tests in `tests/test_doctor.py` for `_windows_system_exe()` (normal return, buffer resize retry, zero-length failure, missing file), trusted-SID write-ACE allowlisting, `INHERIT_ONLY_ACE` skip, and `0x05` object ACE fail-closed behavior; tightened Windows script security contract assertions in `tests/test_scripts.py`.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added
