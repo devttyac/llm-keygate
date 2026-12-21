@@ -16,9 +16,11 @@ if sys.platform == "win32":
     _PROGRAM_DATA = os.environ.get("ProgramData") or r"C:\ProgramData"
     DEFAULT_CONFIG_PATH = os.path.join(_PROGRAM_DATA, "llm-keygate", "routes.json")
     DEFAULT_KEY_DIR = os.path.join(_PROGRAM_DATA, "llm-keygate", "keys")
+    DEFAULT_CALLER_DIR = os.path.join(_PROGRAM_DATA, "llm-keygate", "callers")
 else:
     DEFAULT_CONFIG_PATH = "/etc/llm-keygate/routes.json"
     DEFAULT_KEY_DIR = "/etc/llm-keygate/keys"
+    DEFAULT_CALLER_DIR = "/etc/llm-keygate/callers"
 CANARY_KEY_FILE = "canary.key"
 
 ALLOWED_TOP_KEYS = frozenset({"port", "routes"})
@@ -33,6 +35,7 @@ OPTIONAL_ROUTE_KEYS = frozenset({
     "key_id",
     "stream",
     "allowed_query_params",
+    "caller_token_file",
 })
 ALLOWED_ROUTE_KEYS = REQUIRED_ROUTE_KEYS | OPTIONAL_ROUTE_KEYS
 ALLOWED_AUTH_HEADERS = frozenset({
@@ -45,6 +48,7 @@ ALLOWED_AUTH_HEADERS = frozenset({
 RESERVED_PATHS = frozenset({"/health", "/v1/canary/status"})
 
 ROUTE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9/_-]{0,63}\Z")
+CALLER_TOKEN_FILENAME_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\.token\Z")
 HOST_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 QUERY_PARAM_NAME_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,32}\Z")
 MAX_QUERY_PARAMS = 16
@@ -156,6 +160,41 @@ def _validate_allowed_query_params(raw: object, route_id: str) -> dict:
     return normalized
 
 
+def validate_caller_token_file(val: object, route_id: str = "runtime") -> str:
+    """Validate optional per-route caller_token_file.
+
+    Accepts either a safe filename matching CALLER_TOKEN_FILENAME_RE (resolved
+    inside CALLER_DIR) or a clean normalized absolute path ending in '.token'
+    with no '..', '//', leading '\\\\', or control characters.
+    """
+    if not isinstance(val, str) or not val:
+        raise ConfigError(f"route {route_id!r} caller_token_file must be a non-empty string")
+    if not val.isascii() or _has_control_chars(val) or val != val.strip():
+        raise ConfigError(f"route {route_id!r} invalid caller_token_file: {val!r}")
+    if ".." in val:
+        raise ConfigError(f"route {route_id!r} caller_token_file must not contain '..': {val!r}")
+    if "//" in val:
+        raise ConfigError(f"route {route_id!r} caller_token_file must not contain '//': {val!r}")
+    if val.startswith("\\\\"):
+        raise ConfigError(f"route {route_id!r} caller_token_file must not start with '\\\\\\\\': {val!r}")
+    if os.path.normpath(val) != val:
+        raise ConfigError(f"route {route_id!r} caller_token_file must be normalized: {val!r}")
+    if not val.endswith(".token"):
+        raise ConfigError(f"route {route_id!r} caller_token_file must end with '.token': {val!r}")
+    if CALLER_TOKEN_FILENAME_RE.match(val):
+        return val
+    if os.path.isabs(val):
+        base = os.path.basename(val)
+        stem = base[:-6]
+        if not stem or stem in (".", ".."):
+            raise ConfigError(f"route {route_id!r} caller_token_file must have a filename before '.token': {val!r}")
+        return val
+    raise ConfigError(f"route {route_id!r} invalid caller_token_file: {val!r}")
+
+
+_validate_caller_token_file = validate_caller_token_file
+
+
 def validate_config(data: object) -> dict:
     """Validate parsed routes.json dict and return normalized config."""
     if not isinstance(data, dict):
@@ -206,6 +245,10 @@ def validate_config(data: object) -> dict:
         raw_qp = entry.get("allowed_query_params", {})
         allowed_query_params = _validate_allowed_query_params(raw_qp, route_id)
 
+        caller_token_file = None
+        if "caller_token_file" in entry:
+            caller_token_file = _validate_caller_token_file(entry["caller_token_file"], route_id)
+
         path = _validate_path(entry["path"], require_v1=True, field=f"route {route_id!r} path")
         if path in seen_paths:
             raise ConfigError(f"duplicate route path: {path!r}")
@@ -241,6 +284,7 @@ def validate_config(data: object) -> dict:
             "auth_prefix": auth_prefix,
             "stream": stream,
             "allowed_query_params": allowed_query_params,
+            "caller_token_file": caller_token_file,
         }
 
     # Prevent cross-route ambiguity: route A's route_id must not equal route B's key_id
