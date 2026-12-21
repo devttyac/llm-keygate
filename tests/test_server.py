@@ -608,3 +608,130 @@ def test_read_key_hardening(tmp_path, monkeypatch):
     monkeypatch.setattr(srv_mod.os, "lstat", lambda _p: fake_reparse)
     monkeypatch.setattr(srv_mod.sys, "platform", "win32")
     assert srv_mod.read_key("good.key", str(key_dir)) is None
+
+
+def test_per_route_max_req_bytes_enforced(tmp_path, monkeypatch):
+    routes = cfg_mod.validate_config(
+        {
+            "port": 4195,
+            "routes": {
+                "small-route": {
+                    "path": "/v1/small",
+                    "upstream_host": "api.anthropic.com",
+                    "upstream_path": "/v1/messages",
+                    "auth_header": "x-api-key",
+                    "auth_prefix": "",
+                    "max_req_bytes": 16,
+                }
+            },
+        }
+    )["routes"]
+
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    (key_dir / "small-route.key").write_text("dummy-small-secret-key-0123456789\n", encoding="utf-8")
+
+    recorder = {}
+    monkeypatch.setattr(
+        srv_mod,
+        "make_upstream_connection",
+        lambda host, timeout: FakeConnection(recorder),
+    )
+
+    srv = srv_mod.KeygateServer(("127.0.0.1", 0), srv_mod.KeygateHandler, routes=routes, key_dir=str(key_dir))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_port
+
+        # Exceeds per-route cap (17 > 16) -> 413 without calling upstream
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1/small", body=b"x" * 17, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 413
+        assert body == {"error": "request too large"}
+        assert recorder == {}
+
+        # Within per-route cap (16 == 16) -> 200 and forwarded
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1/small", body=b"x" * 16, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+        assert recorder["body"] == b"x" * 16
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_huge_numeric_headers_and_missing_key_skips_body_read(tmp_path):
+    routes = cfg_mod.validate_config(
+        {
+            "port": 4195,
+            "routes": {
+                "audio": {
+                    "path": "/v1/audio",
+                    "upstream_host": "api.openai.com",
+                    "upstream_path": "/v1/audio/transcriptions",
+                    "auth_header": "authorization",
+                    "auth_prefix": "Bearer ",
+                    "max_req_bytes": 26 * 1024 * 1024,
+                }
+            },
+        }
+    )["routes"]
+
+    key_dir = tmp_path / "keys"
+    key_dir.mkdir()
+    srv = srv_mod.KeygateServer(("127.0.0.1", 0), srv_mod.KeygateHandler, routes=routes, key_dir=str(key_dir))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_port
+
+        # 5000-digit Content-Length -> HTTP 400 cleanly (no int() DoS / drop)
+        huge_cl = "9" * 5000
+        raw_cl = _raw_http(
+            port,
+            f"POST /v1/audio HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {huge_cl}\r\n\r\n".encode("ascii"),
+        )
+        assert b"HTTP/1.1 400" in raw_cl
+        assert b"invalid content-length" in raw_cl
+
+        # 5000-digit X-Keygate-Timeout -> HTTP 400 cleanly
+        huge_to = "9" * 5000
+        raw_to = _raw_http(
+            port,
+            (
+                f"POST /v1/audio HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"X-Keygate-Timeout: {huge_to}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ).encode("ascii"),
+        )
+        assert b"HTTP/1.1 400" in raw_to
+        assert b"invalid timeout" in raw_to
+
+        # Missing-key route with 26 MB Content-Length and empty body returns 503 WITHOUT buffering body
+        raw_503 = _raw_http(
+            port,
+            (
+                f"POST /v1/audio HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Length: {26 * 1024 * 1024}\r\n\r\n"
+            ).encode("ascii"),
+        )
+        assert b"HTTP/1.1 503" in raw_503
+        assert b"key not configured" in raw_503
+
+        # Invalid runtime max_req_bytes fails closed with 503
+        srv.path_to_route["/v1/audio"][1]["max_req_bytes"] = True
+        raw_cfg = _raw_http(
+            port,
+            f"POST /v1/audio HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii"),
+        )
+        assert b"HTTP/1.1 503" in raw_cfg
+        assert b"invalid route config" in raw_cfg
+    finally:
+        srv.shutdown()
+        srv.server_close()

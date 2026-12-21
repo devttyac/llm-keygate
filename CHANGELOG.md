@@ -2,6 +2,14 @@
 
 All notable changes to `llm-keygate` are documented in this file.
 
+## [1.4.1] - 2026-12-21
+
+### Added
+- **Optional per-route `max_req_bytes` (`src/config.py`, `src/server.py`):** Allows routes (such as audio or multipart upload endpoints) to override the default 10 MB request body cap (`DEFAULT_MAX_REQ_BYTES`) with a strict integer in `1..26 * 1024 * 1024` bytes (`MAX_ALLOWED_REQ_BYTES`, 26 MB). Routes omitting `max_req_bytes` continue to enforce 10 MB.
+
+### Tests
+- Added config validation tests in `tests/test_config.py` and per-route `413`/forwarding tests in `tests/test_server.py`.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added
