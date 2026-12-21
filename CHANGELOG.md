@@ -2,6 +2,17 @@
 
 All notable changes to `llm-keygate` are documented in this file.
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **Opt-in per-caller Bearer token authentication (`src/config.py`, `src/server.py`):** Added optional `"caller_token_file"` route config key (accepts a safe `<name>.token` filename inside `CALLER_DIR` or a clean absolute `.token` path with no `..` or control chars) and `DEFAULT_CALLER_DIR` / `LLM_KEYGATE_CALLER_DIR`. When configured on a route, `server.py` loads the token safely (`O_NOFOLLOW | O_NONBLOCK`, regular file, reparse-point check, minimum 32 printable ASCII chars), fails closed with `503` (`caller_auth_unavailable`) if missing/unreadable/invalid, requires an exact single `Authorization: Bearer <token>` header (`401` with `WWW-Authenticate: Bearer` if missing/malformed), compares with `hmac.compare_digest` (`403` on mismatch), logs rejection statuses without token material, and never forwards the caller's `Authorization` header upstream. Routes omitting `caller_token_file` remain 100% backwards-compatible.
+- **Caller enrollment helpers (`scripts/enroll-caller.sh`, `scripts/windows/enroll-caller.ps1`):** Elevated companion scripts for macOS/Linux and Windows to generate or rotate (`--rotate` / `-Rotate`) 256-bit CSPRNG caller tokens into a traverse-only directory (`0711` + `0440 _keygate:<group>` on POSIX; locked NTFS ACLs granting `(X)` on the directory and `:R` on `<name>.token` to `NT SERVICE\llm-keygate` and the enrolled caller SID on Windows), refusing symlinks/reparse points and broad/privileged groups or SIDs, and never printing token values. `scripts/windows/install.ps1` deploys `enroll-caller.ps1` alongside the existing lifecycle scripts.
+- **Example config (`examples/routes.caller-auth.json`):** Demonstrates a route protected with `caller_token_file`.
+- **Two-layer defense documentation (`SECURITY.md`):** Updated `L1` and `L7`, added *Two Defense Layers: Loopback Binding vs. Same-Host Caller Isolation* with diagram reference and primary-source security whitepapers/standards (`Confused Deputy`, `CWE-441`, `CWE-306`, `CaMeL`, OWASP Agentic `ASI03`).
+
+### Tests
+- Added `tests/test_caller_auth.py` covering `caller_token_file` config validation, `401`/`403`/`503`/`200` dispatch behavior, fail-closed token file hardening (missing, short, symlink, control chars, reparse point, `st_dev`/`st_ino` swap), `enroll-caller.sh` CLI and inline-helper security checks, `scripts/windows/enroll-caller.ps1` security contract checks, backwards compatibility, and ensuring caller `Authorization` headers are never forwarded upstream.
+
 ## [1.3.1] - 2026-12-20
 
 ### Fixed

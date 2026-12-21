@@ -11,6 +11,7 @@ any AI coding agent.
 Zero third-party dependencies (Python 3.9+ stdlib only).
 """
 
+import hmac
 import http.client
 import http.server
 import json
@@ -34,13 +35,16 @@ import config as cfg_mod  # noqa: E402
 BIND_HOST = "127.0.0.1"
 CONFIG_PATH = os.environ.get("LLM_KEYGATE_CONFIG", cfg_mod.DEFAULT_CONFIG_PATH)
 KEY_DIR = os.environ.get("LLM_KEYGATE_KEY_DIR", cfg_mod.DEFAULT_KEY_DIR)
+CALLER_DIR = os.environ.get("LLM_KEYGATE_CALLER_DIR", cfg_mod.DEFAULT_CALLER_DIR)
 CANARY_KEY_FILE = cfg_mod.CANARY_KEY_FILE
 
 MAX_REQ_BYTES = 10 * 1024 * 1024     # 10 MB
 MAX_RESP_BYTES = 20 * 1024 * 1024    # 20 MB (buffered responses)
 MAX_STREAM_BYTES = 50 * 1024 * 1024  # 50 MB (opt-in SSE streaming responses)
 STREAM_READ_CHUNK = 8192
+MAX_SECRET_BYTES = 4096
 MIN_KEY_LEN = 16
+MIN_CALLER_TOKEN_LEN = 32
 DEFAULT_TIMEOUT = 60
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 300
@@ -86,10 +90,81 @@ def log(msg: str) -> None:
         pass
 
 
-def read_key(filename: str, key_dir: str = None):
-    """Load key on demand from key_dir, refusing symlinks, reparse points, and special files."""
-    base = KEY_DIR if key_dir is None else key_dir
-    full_path = os.path.join(base, filename)
+def _has_unsafe_symlink_parent(full_path: str) -> bool:
+    """Return True if any parent directory is a symlink or reparse point (allowing strict macOS OS aliases)."""
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    immediate_parent = os.path.dirname(full_path)
+    if not immediate_parent:
+        return True
+    try:
+        imm_st = os.lstat(immediate_parent)
+    except OSError:
+        return True
+    if (
+        stat.S_ISLNK(imm_st.st_mode)
+        or bool(getattr(imm_st, "st_file_attributes", 0) & reparse_flag)
+        or not stat.S_ISDIR(imm_st.st_mode)
+    ):
+        return True
+
+    cur = immediate_parent
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return True
+        if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+            return True
+        if stat.S_ISLNK(st.st_mode):
+            if sys.platform == "darwin" and cur in ("/etc", "/var", "/tmp"):
+                try:
+                    expected = f"private/{cur.lstrip('/')}"
+                    pst = os.lstat(f"/private{cur}")
+                    if os.readlink(cur) == expected and stat.S_ISDIR(pst.st_mode) and pst.st_uid == 0:
+                        parent = os.path.dirname(cur)
+                        if parent == cur:
+                            break
+                        cur = parent
+                        continue
+                except OSError:
+                    return True
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _caller_posix_stat_ok(st) -> bool:
+    """Enforce strict POSIX ownership, link-count, and permission invariants on caller tokens."""
+    if st.st_nlink != 1:
+        return False
+    if st.st_uid != os.geteuid() and st.st_uid != 0:
+        return False
+    if st.st_mode & 0o007:
+        return False
+    if st.st_mode & 0o222:
+        return False
+    return True
+
+
+def _read_secret_file(
+    full_path: str,
+    min_len: int,
+    *,
+    max_bytes: int = MAX_SECRET_BYTES,
+    printable_ascii_only: bool = False,
+    strict_caller_perms: bool = False,
+):
+    """Safely read a bounded regular secret file, refusing symlinks, reparse points, and special files."""
+    if strict_caller_perms:
+        if _has_unsafe_symlink_parent(full_path):
+            return None
     try:
         st = os.lstat(full_path)
     except OSError:
@@ -98,6 +173,10 @@ def read_key(filename: str, key_dir: str = None):
         return None
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
     if bool(getattr(st, "st_file_attributes", 0) & reparse_flag):
+        return None
+    if st.st_size > max_bytes:
+        return None
+    if strict_caller_perms and os.name == "posix" and not _caller_posix_stat_ok(st):
         return None
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -109,14 +188,23 @@ def read_key(filename: str, key_dir: str = None):
         except OSError:
             return None
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            fst = os.fstat(fd)
+            if os.name == "posix" and (st.st_dev != fst.st_dev or st.st_ino != fst.st_ino):
                 os.close(fd)
                 fd = -1
                 return None
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+                os.close(fd)
                 fd = -1
-                raw = f.read().strip()
-        except (OSError, UnicodeDecodeError):
+                return None
+            if strict_caller_perms and os.name == "posix" and not _caller_posix_stat_ok(fst):
+                os.close(fd)
+                fd = -1
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                raw_bytes = f.read(max_bytes + 1)
+        except OSError:
             if fd >= 0:
                 try:
                     os.close(fd)
@@ -125,14 +213,92 @@ def read_key(filename: str, key_dir: str = None):
             return None
     else:
         try:
-            with open(full_path, "r", encoding="utf-8") as f:
-                raw = f.read().strip()
-        except (OSError, UnicodeDecodeError):
+            with open(full_path, "rb") as f:
+                fst = os.fstat(f.fileno())
+                if os.name == "posix" and (st.st_dev != fst.st_dev or st.st_ino != fst.st_ino):
+                    return None
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+                    return None
+                if strict_caller_perms and os.name == "posix" and not _caller_posix_stat_ok(fst):
+                    return None
+                raw_bytes = f.read(max_bytes + 1)
+        except OSError:
             return None
 
-    if len(raw) < MIN_KEY_LEN or any(c in raw for c in ("\r", "\n", "\x00")):
+    if len(raw_bytes) > max_bytes:
+        return None
+
+    if printable_ascii_only:
+        try:
+            content = raw_bytes.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        if content.endswith("\r\n"):
+            raw = content[:-2]
+        elif content.endswith("\n"):
+            raw = content[:-1]
+        else:
+            raw = content
+        if len(raw) < min_len or any(not (33 <= ord(c) <= 126) for c in raw):
+            return None
+        return raw
+
+    try:
+        content = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    raw = content.strip()
+    if len(raw) < min_len or any(c in raw for c in ("\r", "\n", "\x00")):
         return None
     return raw
+
+
+def read_key(filename: str, key_dir: str = None):
+    """Load key on demand from key_dir, refusing symlinks, reparse points, and special files."""
+    base = KEY_DIR if key_dir is None else key_dir
+    return _read_secret_file(
+        os.path.join(base, filename),
+        min_len=MIN_KEY_LEN,
+        max_bytes=MAX_SECRET_BYTES,
+        printable_ascii_only=False,
+        strict_caller_perms=False,
+    )
+
+
+def read_caller_token(token_file: str, caller_dir: str = None):
+    """Load per-route caller token on demand, failing closed on any invalid path, mode, or content."""
+    try:
+        validated = cfg_mod.validate_caller_token_file(token_file)
+    except cfg_mod.ConfigError:
+        return None
+    if os.path.isabs(validated):
+        full_path = validated
+    else:
+        base = CALLER_DIR if caller_dir is None else caller_dir
+        full_path = os.path.join(base, validated)
+    return _read_secret_file(
+        full_path,
+        min_len=MIN_CALLER_TOKEN_LEN,
+        max_bytes=MAX_SECRET_BYTES,
+        printable_ascii_only=True,
+        strict_caller_perms=True,
+    )
+
+
+def _parse_bearer_token(headers):
+    """Extract token from an exact single 'Authorization: Bearer <token>' header, or None."""
+    auth_headers = headers.get_all("Authorization") or []
+    if len(auth_headers) != 1:
+        return None
+    raw = auth_headers[0]
+    if has_bad_header_chars(raw):
+        return None
+    scheme, sep, token = raw.partition(" ")
+    if sep != " " or scheme.lower() != "bearer":
+        return None
+    if not token or any(not (33 <= ord(c) <= 126) for c in token):
+        return None
+    return token
 
 
 def has_bad_header_chars(val: str) -> bool:
@@ -178,11 +344,15 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
         port = self.server.server_port
         return {f"127.0.0.1:{port}", f"localhost:{port}"}
 
-    def _send_json(self, status: int, obj: dict) -> None:
+    def _send_json(self, status: int, obj: dict, extra_headers: dict = None) -> None:
         body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if not has_bad_header_chars(k) and not has_bad_header_chars(v):
+                    self.send_header(k, v)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -334,6 +504,43 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
             return
         route_name, cfg = entry
 
+        # Opt-in per-caller Bearer token authentication (fail-closed when configured)
+        caller_token_file = cfg.get("caller_token_file")
+        if caller_token_file is not None:
+            expected_token = read_caller_token(caller_token_file, self.server.caller_dir)
+            if expected_token is None:
+                log(f"BLOCKED POST {path} ({route_name}) -> 503 (caller_auth_unavailable)")
+                self._send_json(
+                    503,
+                    {
+                        "error": "caller_auth_unavailable",
+                        "message": "caller token is missing, unreadable, or invalid",
+                    },
+                )
+                return
+            provided_token = _parse_bearer_token(self.headers)
+            if provided_token is None:
+                log(f"BLOCKED POST {path} ({route_name}) -> 401 (missing or malformed caller token)")
+                self._send_json(
+                    401,
+                    {
+                        "error": "unauthorized",
+                        "message": "missing or malformed Authorization Bearer token",
+                    },
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return
+            if not hmac.compare_digest(provided_token, expected_token):
+                log(f"BLOCKED POST {path} ({route_name}) -> 403 (invalid caller token)")
+                self._send_json(
+                    403,
+                    {
+                        "error": "forbidden",
+                        "message": "invalid caller token",
+                    },
+                )
+                return
+
         # Enforce strict per-route query-parameter allowlist (zero raw passthrough)
         upstream_target = cfg["upstream_path"]
         if has_q:
@@ -362,15 +569,19 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(413, {"error": "request too large"})
             return
 
-        # Validate optional X-Keygate-Timeout
-        raw_to = self.headers.get("X-Keygate-Timeout")
+        # Validate optional X-Keygate-Timeout (reject duplicate headers)
+        to_headers = self.headers.get_all("X-Keygate-Timeout") or []
+        if len(to_headers) > 1:
+            self._send_json(400, {"error": "invalid timeout"})
+            return
+        raw_to = to_headers[0] if to_headers else None
         timeout = DEFAULT_TIMEOUT
         if raw_to is not None:
-            try:
-                timeout = int(raw_to.strip())
-            except ValueError:
+            s_to = raw_to.strip()
+            if not s_to or not s_to.isascii() or not s_to.isdigit():
                 self._send_json(400, {"error": "invalid timeout"})
                 return
+            timeout = int(s_to)
             if timeout < MIN_TIMEOUT or timeout > MAX_TIMEOUT:
                 self._send_json(400, {"error": "invalid timeout"})
                 return
@@ -485,11 +696,13 @@ class KeygateServer(http.server.ThreadingHTTPServer):
         RequestHandlerClass,
         routes: dict,
         key_dir: str = KEY_DIR,
+        caller_dir: str = CALLER_DIR,
         max_concurrent: int = MAX_CONCURRENT_REQUESTS,
     ):
         self.routes = routes
         self.path_to_route = {cfg["path"]: (name, cfg) for name, cfg in routes.items()}
         self.key_dir = key_dir
+        self.caller_dir = caller_dir
         self._concurrency_sem = threading.BoundedSemaphore(max_concurrent)
         super().__init__(server_address, RequestHandlerClass)
 
@@ -531,18 +744,24 @@ class KeygateServer(http.server.ThreadingHTTPServer):
             self._concurrency_sem.release()
 
 
-def build_server(config_path: str = CONFIG_PATH, key_dir: str = KEY_DIR):
+def build_server(config_path: str = CONFIG_PATH, key_dir: str = KEY_DIR, caller_dir: str = CALLER_DIR):
     """Load and validate config and construct a bound KeygateServer, returning (server, cfg)."""
     cfg = cfg_mod.load_config(config_path)
     port = cfg["port"]
     routes = cfg["routes"]
-    server = KeygateServer((BIND_HOST, port), KeygateHandler, routes=routes, key_dir=key_dir)
+    server = KeygateServer(
+        (BIND_HOST, port),
+        KeygateHandler,
+        routes=routes,
+        key_dir=key_dir,
+        caller_dir=caller_dir,
+    )
     return server, cfg
 
 
 def main() -> int:
     try:
-        server, cfg = build_server(CONFIG_PATH, KEY_DIR)
+        server, cfg = build_server(CONFIG_PATH, KEY_DIR, CALLER_DIR)
     except cfg_mod.ConfigError as exc:
         log(f"FATAL config error: {exc}")
         return 1

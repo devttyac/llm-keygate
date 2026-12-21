@@ -49,6 +49,15 @@ Install the service, store a provider credential, and verify isolation boundarie
 
 Send a keyless verification request using `/usr/bin/python3 -I -B examples/client_example.py`, or remove the daemon, keys, and `_keygate` user with `/usr/bin/env -i /bin/bash --noprofile --norc /usr/local/libexec/llm-keygate/uninstall.sh`.
 
+Optional per-caller hardening on **macOS/Linux**:
+
+```bash
+# Provision a 256-bit Bearer token (0440 _keygate:my-group in a traverse-only 0711 dir)
+sudo ./scripts/enroll-caller.sh --caller my-service --group my-group
+```
+
+Add `"caller_token_file": "my-service.token"` to the target route in `/etc/llm-keygate/routes.json` and restart or reload `llm-keygate`. See [Two Defense Layers](SECURITY.md#two-defense-layers-loopback-binding-vs-same-host-caller-isolation) for the full trust model.
+
 On **Windows** (elevated Administrator PowerShell):
 
 ```powershell
@@ -61,6 +70,15 @@ On **Windows** (elevated Administrator PowerShell):
 # 3. Verify NTFS ACL isolation and trusted Python chain
 python.exe -I -B "C:\Program Files\llm-keygate\doctor.py" --all
 ```
+
+Optional per-caller hardening on **Windows** (elevated Administrator PowerShell):
+
+```powershell
+# Provision a 256-bit Bearer token locked to SYSTEM, Administrators, NT SERVICE\llm-keygate:R, and <DOMAIN\User>:R
+.\scripts\windows\enroll-caller.ps1 -Caller my-service -Account "DOMAIN\User"
+```
+
+Pass `-CallerDir <path>` to override the default `%ProgramData%\llm-keygate\callers` directory or `-Rotate` to replace an existing token atomically. Add `"caller_token_file": "my-service.token"` to the target route in `%ProgramData%\llm-keygate\routes.json` and restart the `llm-keygate` service.
 
 Remove the Windows Service and `C:\Program Files\llm-keygate\` with `& "C:\Program Files\llm-keygate\uninstall.ps1"` (add `-RemoveData` to delete `%ProgramData%\llm-keygate\` without prompting).
 
@@ -105,6 +123,17 @@ sequenceDiagram
 3. **On-demand key injection:** For matched routes, `server.py` loads `/etc/llm-keygate/keys/<key_id>.key` (`0640 root:_keygate`), sets the configured `auth_header` and `auth_prefix`, and connects directly over TLS 1.2+ to port `443` while ignoring redirects and proxy environment variables.
 4. **Bounded redaction:** Buffered routes (`20 MB` cap) and opt-in SSE routes (`50 MB` cap) scrub exact UTF-8 key bytes to `[REDACTED]` before writing headers or body chunks back to the caller.
 
+### Optional Inner Wall: Per-Caller Bearer Auth (v1.4.0)
+
+- **Outer Wall (default):** `127.0.0.1` loopback binding plus root-owned `/etc/llm-keygate/keys/` (`0640 root:_keygate`) blocks network exposure and prevents interactive processes from reading raw API keys.
+- **Inner Wall (opt-in):** Adding `caller_token_file` to a route requires a matching `Authorization: Bearer <token>` header validated in constant time (`hmac.compare_digest`), failing closed with `401`, `403`, or `503`. Provision tokens with `scripts/enroll-caller.sh` on macOS/Linux (`0440 _keygate:<group>` inside a traverse-only `0711` directory) or `scripts/windows/enroll-caller.ps1` on Windows (elevated Administrator PowerShell, traverse-only `(X)` directory ACE and read-only `:R` token ACE under `%ProgramData%\llm-keygate\callers`) to isolate scheduled runners from interactive AI shells and browser-to-localhost requests.
+
+![Local AI Proxy Security: Loopback + Caller Isolation](assets/loopback-caller-isolation.jpg)
+
+*Caller token files are provisioned at `0440 _keygate:<group>` inside a traverse-only `0711` directory, while provider API keys in `keys/` use `0640 root:_keygate`; `llm-keygate` proxies HTTP LLM routes only.*
+
+See [Two Defense Layers: Loopback Binding vs. Same-Host Caller Isolation](SECURITY.md#two-defense-layers-loopback-binding-vs-same-host-caller-isolation) and [References & Whitepapers](SECURITY.md#references--whitepapers) for residual bounds and primary-source references.
+
 <details id="threat-model">
 <summary>Route schema, CLI flags, environment variables, limits, and service hardening</summary>
 
@@ -121,8 +150,9 @@ sequenceDiagram
 | `routes.<id>.key_id` | No | `<route_id>` | Shared key file identifier across multiple routes. |
 | `routes.<id>.stream` | No | `false` | Enables HTTP/1.1 chunked `text/event-stream` passthrough. |
 | `routes.<id>.allowed_query_params` | No | `{}` | Exact parameter-to-value allowlist canonicalized via `urlencode`. |
+| `routes.<id>.caller_token_file` | No | `none` | Safe `<name>.token` filename in `CALLER_DIR` or normalized absolute `.token` path (no `..` or control chars). |
 
-Built-in presets in `examples/`: `routes.anthropic.json` (`/v1/anthropic`), `routes.multi-provider.json` (`/v1/anthropic`, `/v1/openai`, `/v1/gemini`, `/v1/openrouter`), and `routes.claude-code.json` (`/v1/messages` with `stream: true` and `?beta=true`, plus `/v1/messages/count_tokens` sharing `key_id: "anthropic"`).
+Built-in presets in `examples/`: `routes.anthropic.json` (`/v1/anthropic`), `routes.multi-provider.json` (`/v1/anthropic`, `/v1/openai`, `/v1/gemini`, `/v1/openrouter`), `routes.claude-code.json` (`/v1/messages` with `stream: true` and `?beta=true`, plus `/v1/messages/count_tokens` sharing `key_id: "anthropic"`), and `routes.caller-auth.json` (`/v1/anthropic` protected by `caller_token_file: "my-service.token"`).
 
 ### CLI Flags, Environment Variables, and Headers
 
@@ -133,7 +163,10 @@ Built-in presets in `examples/`: `routes.anthropic.json` (`/v1/anthropic`), `rou
 | `doctor.py` | `--all` \| `--intruder` \| `--foreign-route` \| `--trusted-health` \| `--python-chain` | Required | Runs `EACCES`/`PermissionError`, `403`, canary `/v1/canary/status`, and trusted Python chain checks. |
 | `doctor.py` | `--port <n>`, `--config <path>`, `--canary-path <path>` | `/etc/llm-keygate/routes.json` | Overrides target port, config file, or canary file path. |
 | `src/config.py` | `--validate` \| `--port` \| `--list-routes` \| `--list-keys` \| `--key-file` \| `--routes-for-key` | — | Validates `routes.json` and resolves deterministic key mappings. |
+| `scripts/enroll-caller.sh` | `--caller`, `--group`, `--rotate`, `--caller-dir`, `--help` | `/etc/llm-keygate/callers` | Provisions or rotates 256-bit caller tokens (`0440 _keygate:<group>` in a `0711` dir) on macOS/Linux. |
+| `scripts/windows/enroll-caller.ps1` | `-Caller <name> -Account <DOMAIN\User> [-CallerDir <path>] [-Rotate]` | `%ProgramData%\llm-keygate\callers` | Requires Administrator PowerShell; provisions or rotates 256-bit caller tokens locked with locale-independent SID `icacls /inheritance:r` (traverse-only `(X)` dir, read-only `:R` token file) on Windows. |
 | `server.py` | `LLM_KEYGATE_CONFIG`, `LLM_KEYGATE_KEY_DIR` | `/etc/llm-keygate/...` (`%ProgramData%\llm-keygate\...` on Windows) | Overrides route configuration path or key directory. |
+| `server.py` | `LLM_KEYGATE_CALLER_DIR` | `/etc/llm-keygate/callers` (`%ProgramData%\llm-keygate\callers` on Windows) | Overrides caller token directory for relative `caller_token_file` entries. |
 | `doctor.py` / Client | `LLM_KEYGATE_PORT` | `4195` | Overrides target proxy port when `--port` is omitted. |
 | Request Header | `X-Keygate-Timeout` | `60` | Sets upstream socket timeout in seconds (`1`–`300`). |
 
@@ -144,7 +177,8 @@ Built-in presets in `examples/`: `routes.anthropic.json` (`/v1/anthropic`), `rou
 - **macOS (`launchd`) hardening:** `com.devttyac.llm-keygate` runs `/usr/bin/python3 -I -B /usr/local/libexec/llm-keygate/server.py` as `_keygate:_keygate` with `RunAtLoad` and `KeepAlive`, after clean-env (`env -i bash --noprofile --norc`), symlink refusal, `root:wheel` Python chain verification, and `sudo -k` cleanup.
 - **Linux (`systemd`) hardening:** `llm-keygate.service` enforces `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, `ReadOnlyPaths=/etc/llm-keygate /usr/local/libexec/llm-keygate`, and `journald` logging.
 - **Windows Service hardening (`NT SERVICE\llm-keygate`):** `src/win_service.py` wraps `advapi32.dll` via pure-stdlib `ctypes` (no `pywin32` or NSSM) with monotonic `SERVICE_STOP_PENDING` checkpoints, console-less `sys.stdout is None` safety, and `--check-types`. PowerShell scripts enforce `#Requires -RunAsAdministrator`, lock directories and files with locale-independent SID `icacls /inheritance:r` (`*S-1-5-18`, `*S-1-5-32-544`, read-only `NT SERVICE\llm-keygate`), reject `%LOCALAPPDATA%` / `WindowsApps` interpreters and verify full reparse-point, owner SID, and DACL write-denial chains (`Assert-SafePythonInterpreter`, mirrored by `doctor.py --python-chain`), and validate/reset destination ownership (`Assert-DestinationSafe`). `read_key()` refuses symlinks, non-regular files, and NTFS reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`), using `O_NOFOLLOW` on POSIX while relying on locked `%ProgramData%\llm-keygate\keys\` NTFS ACLs on Windows. Native Windows behavior is verified on GitHub Actions `windows-latest` CI; live physical Windows workstation smoke-testing remains pending (`W2`).
-- **Accepted limits (`L1`–`L9`, `W1`–`W2`):** Prevents raw credential theft, not authorized local route consumption (`L1`), `root`/Administrator compromise (`L2`), or malicious `sudo`/UAC elevation approval (`L3`). On Windows, DPAPI encryption is deferred (`W1`) and live physical workstation smoke-testing remains pending (`W2`). See [SECURITY.md](SECURITY.md) for the full list.
+- **Per-caller Bearer auth (`caller_token_file`, `v1.4.0`):** When configured on a route, `server.py` enforces regular-file and non-reparse-point checks (`O_NOFOLLOW | O_NONBLOCK` on POSIX; locked `%ProgramData%\llm-keygate\callers\` NTFS ACLs on Windows where stdlib lacks `O_NOFOLLOW`), requires at least `32` printable ASCII characters, and fails closed with `503 caller_auth_unavailable` if missing, unreadable, or invalid. Missing or malformed `Authorization` headers return `401` (`WWW-Authenticate: Bearer`), token mismatches fail `hmac.compare_digest` with `403`, and the caller's `Authorization` header is never forwarded upstream. Routes omitting `caller_token_file` remain backwards-compatible.
+- **Accepted limits (`L1`–`L9`, `W1`–`W2`):** Prevents raw credential theft by default, not authorized local route consumption when `caller_token_file` is omitted (`L1`), `root`/Administrator compromise (`L2`), or malicious `sudo`/UAC elevation approval (`L3`). Per-client localhost auth is opt-in via `caller_token_file` and isolates distinct OS accounts/groups rather than processes sharing the same UID/group (`L7`). On Windows, DPAPI encryption is deferred (`W1`) and live physical workstation smoke-testing remains pending (`W2`). See [SECURITY.md](SECURITY.md) for the full list.
 
 </details>
 
@@ -158,7 +192,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) and run the full CI verification suite (
 /usr/bin/python3 -I src/config.py --validate examples/routes.anthropic.json
 /usr/bin/python3 -I src/config.py --validate examples/routes.multi-provider.json
 /usr/bin/python3 -I src/config.py --validate examples/routes.claude-code.json
-/bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
+/usr/bin/python3 -I src/config.py --validate examples/routes.caller-auth.json
+/bin/bash -n scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/enroll-caller.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
 shellcheck scripts/install.sh scripts/set-key.sh scripts/uninstall.sh scripts/linux/install.sh scripts/linux/set-key.sh scripts/linux/uninstall.sh
 python3 -m venv .venv && .venv/bin/pip install pytest==8.3.5 && .venv/bin/pytest -q tests/
 ```
@@ -169,4 +204,6 @@ Released under the [MIT License](LICENSE).
 
 ## Security
 
-Read [SECURITY.md](SECURITY.md) for the complete threat model, accepted limits (`L1`–`L9`, `W1`–`W2`), and private vulnerability reporting instructions.
+Read [SECURITY.md](SECURITY.md) for the complete threat model, accepted limits (`L1`–`L9`, `W1`–`W2`), and private vulnerability reporting instructions. For `v1.4.0` caller-isolation guidance and background reading, see [Two Defense Layers: Loopback Binding vs. Same-Host Caller Isolation](SECURITY.md#two-defense-layers-loopback-binding-vs-same-host-caller-isolation), [References & Whitepapers](SECURITY.md#references--whitepapers), and [CHANGELOG.md](CHANGELOG.md).
+
+<!-- readme-craft:style=blueprint-spec palette=fintech-navy-slate layout=left-aligned diagram=3-zone-architecture -->
