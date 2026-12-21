@@ -36,6 +36,7 @@ OPTIONAL_ROUTE_KEYS = frozenset({
     "stream",
     "allowed_query_params",
     "caller_token_file",
+    "max_req_bytes",
 })
 ALLOWED_ROUTE_KEYS = REQUIRED_ROUTE_KEYS | OPTIONAL_ROUTE_KEYS
 ALLOWED_AUTH_HEADERS = frozenset({
@@ -55,6 +56,8 @@ MAX_QUERY_PARAMS = 16
 MAX_QUERY_VALUES = 16
 MAX_QUERY_VALUE_LEN = 64
 FORBIDDEN_QUERY_VALUE_CHARS = frozenset({"&", "=", "?", "#", "%"})
+DEFAULT_MAX_REQ_BYTES = 10 * 1024 * 1024
+MAX_ALLOWED_REQ_BYTES = 26 * 1024 * 1024
 
 
 class ConfigError(ValueError):
@@ -249,6 +252,21 @@ def validate_config(data: object) -> dict:
         if "caller_token_file" in entry:
             caller_token_file = _validate_caller_token_file(entry["caller_token_file"], route_id)
 
+        if "max_req_bytes" in entry:
+            max_req_bytes = entry["max_req_bytes"]
+            if (
+                isinstance(max_req_bytes, bool)
+                or not isinstance(max_req_bytes, int)
+                or max_req_bytes < 1
+                or max_req_bytes > MAX_ALLOWED_REQ_BYTES
+            ):
+                raise ConfigError(
+                    f"route {route_id!r} max_req_bytes must be an integer in "
+                    f"1..{MAX_ALLOWED_REQ_BYTES}, got: {max_req_bytes!r}"
+                )
+        else:
+            max_req_bytes = DEFAULT_MAX_REQ_BYTES
+
         path = _validate_path(entry["path"], require_v1=True, field=f"route {route_id!r} path")
         if path in seen_paths:
             raise ConfigError(f"duplicate route path: {path!r}")
@@ -285,6 +303,7 @@ def validate_config(data: object) -> dict:
             "stream": stream,
             "allowed_query_params": allowed_query_params,
             "caller_token_file": caller_token_file,
+            "max_req_bytes": max_req_bytes,
         }
 
     # Prevent cross-route ambiguity: route A's route_id must not equal route B's key_id

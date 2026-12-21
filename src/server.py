@@ -38,7 +38,7 @@ KEY_DIR = os.environ.get("LLM_KEYGATE_KEY_DIR", cfg_mod.DEFAULT_KEY_DIR)
 CALLER_DIR = os.environ.get("LLM_KEYGATE_CALLER_DIR", cfg_mod.DEFAULT_CALLER_DIR)
 CANARY_KEY_FILE = cfg_mod.CANARY_KEY_FILE
 
-MAX_REQ_BYTES = 10 * 1024 * 1024     # 10 MB
+MAX_REQ_BYTES = cfg_mod.DEFAULT_MAX_REQ_BYTES  # 10 MB
 MAX_RESP_BYTES = 20 * 1024 * 1024    # 20 MB (buffered responses)
 MAX_STREAM_BYTES = 50 * 1024 * 1024  # 50 MB (opt-in SSE streaming responses)
 STREAM_READ_CHUNK = 8192
@@ -559,13 +559,22 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
         if len(cl_headers) != 1:
             self._send_json(400, {"error": "invalid content-length"})
             return
-        cl_raw = cl_headers[0].strip()
-        if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
+        cl_raw = cl_headers[0].strip(" \t")
+        if not cl_raw or len(cl_raw) > 16 or not cl_raw.isascii() or not cl_raw.isdigit():
             self._send_json(400, {"error": "invalid content-length"})
             return
         cl = int(cl_raw)
-        if cl > MAX_REQ_BYTES:
-            log(f"BLOCKED POST {path} oversized ({cl} bytes) -> 413")
+        route_max_bytes = cfg.get("max_req_bytes", MAX_REQ_BYTES)
+        if (
+            type(route_max_bytes) is not int
+            or route_max_bytes < 1
+            or route_max_bytes > cfg_mod.MAX_ALLOWED_REQ_BYTES
+        ):
+            log(f"BLOCKED POST {path} ({route_name}) -> 503 (invalid route config)")
+            self._send_json(503, {"error": "invalid route config"})
+            return
+        if cl > route_max_bytes:
+            log(f"BLOCKED POST {path} oversized ({_safe_log_str(cl_raw, 16)} bytes) -> 413")
             self._send_json(413, {"error": "request too large"})
             return
 
@@ -577,8 +586,8 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
         raw_to = to_headers[0] if to_headers else None
         timeout = DEFAULT_TIMEOUT
         if raw_to is not None:
-            s_to = raw_to.strip()
-            if not s_to or not s_to.isascii() or not s_to.isdigit():
+            s_to = raw_to.strip(" \t")
+            if not s_to or len(s_to) > 4 or not s_to.isascii() or not s_to.isdigit():
                 self._send_json(400, {"error": "invalid timeout"})
                 return
             timeout = int(s_to)
@@ -601,17 +610,17 @@ class KeygateHandler(http.server.BaseHTTPRequestHandler):
         if "content-type" not in upstream_headers:
             upstream_headers["content-type"] = "application/json"
 
-        # Read exact Content-Length bytes; reject truncated bodies
-        body = self.rfile.read(cl) if cl > 0 else b""
-        if len(body) != cl:
-            self._send_json(400, {"error": "truncated request body"})
-            return
-
-        # Load key on demand (never fails server startup when keys are absent)
+        # Load key on demand before buffering request body (never fails server startup when keys are absent)
         api_key = read_key(cfg["key_file"], self.server.key_dir)
         if api_key is None:
             log(f"POST {path} -> 503 (key not configured)")
             self._send_json(503, {"error": "key not configured"})
+            return
+
+        # Read exact Content-Length bytes; reject truncated bodies
+        body = self.rfile.read(cl) if cl > 0 else b""
+        if len(body) != cl:
+            self._send_json(400, {"error": "truncated request body"})
             return
 
         upstream_headers[cfg["auth_header"]] = f"{cfg['auth_prefix']}{api_key}"

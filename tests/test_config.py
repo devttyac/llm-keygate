@@ -325,3 +325,25 @@ def test_windows_default_paths_use_program_data(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(cfg_mod)
+
+
+def test_max_req_bytes_default_and_valid_custom():
+    cfg = cfg_mod.validate_config(_valid_config())
+    assert cfg["routes"]["anthropic"]["max_req_bytes"] == 10 * 1024 * 1024
+
+    for valid_val in (1, 1024, 26 * 1024 * 1024):
+        data = _valid_config()
+        data["routes"]["anthropic"]["max_req_bytes"] = valid_val
+        cfg_custom = cfg_mod.validate_config(data)
+        assert cfg_custom["routes"]["anthropic"]["max_req_bytes"] == valid_val
+
+
+@pytest.mark.parametrize(
+    "bad_max_bytes",
+    [True, False, 0, -1, 10.5, 26 * 1024 * 1024 + 1, "1024", None, [], {}],
+)
+def test_max_req_bytes_rejects_invalid(bad_max_bytes):
+    data = _valid_config()
+    data["routes"]["anthropic"]["max_req_bytes"] = bad_max_bytes
+    with pytest.raises(cfg_mod.ConfigError):
+        cfg_mod.validate_config(data)
