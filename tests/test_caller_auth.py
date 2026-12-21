@@ -887,7 +887,9 @@ def test_enroll_caller_group_check_rejects_gid0_and_canonical_broad_names():
     snippet = m.group(1)
 
     harness = (
-        "import grp, sys, types\n"
+        "import sys, types\n"
+        "grp = types.ModuleType('grp')\n"
+        "sys.modules['grp'] = grp\n"
         "case = sys.argv[1]\n"
         "def fake_getgrnam(name):\n"
         "    if case == 'missing': raise KeyError(name)\n"
