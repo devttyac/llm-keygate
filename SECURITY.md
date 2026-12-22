@@ -48,11 +48,11 @@
 
 ### References & Whitepapers
 
-- Norm Hardy (1988), *"The Confused Deputy (or why capabilities might have been invented)"*, *ACM SIGOPS Operating Systems Review* 22(4) — `https://www.cap-lore.com/CapTheory/ConfusedDeputy.html`
-- MITRE `CWE-441` — Unintended Proxy or Intermediary / "Confused Deputy" — `https://cwe.mitre.org/data/definitions/441.html`
-- MITRE `CWE-306` — Missing Authentication for Critical Function — `https://cwe.mitre.org/data/definitions/306.html`
-- Debenedetti et al. (2025), *"Defeating Prompt Injections by Design (CaMeL)"* — `https://arxiv.org/abs/2503.18813`
-- OWASP GenAI Security Project — Top 10 for Agentic Applications (`ASI03`: Identity & Privilege Abuse) — `https://genai.owasp.org/`
+- Norm Hardy (1988), *"The Confused Deputy (or why capabilities might have been invented)"*, *ACM SIGOPS Operating Systems Review* 22(4), pp. 36–38 — https://doi.org/10.1145/54289.871709
+- MITRE `CWE-441` — Unintended Proxy or Intermediary / "Confused Deputy" — https://cwe.mitre.org/data/definitions/441.html
+- MITRE `CWE-306` — Missing Authentication for Critical Function — https://cwe.mitre.org/data/definitions/306.html
+- Debenedetti et al. (2025), *"Defeating Prompt Injections by Design (CaMeL)"* — https://arxiv.org/abs/2503.18813
+- OWASP GenAI Security Project — Top 10 for Agentic Applications (`ASI03`: Identity and Privilege Abuse) — https://genai.owasp.org/agentic-applications-2026/asi03-identity-and-privilege-abuse/
 
 ---
 
